@@ -1,0 +1,385 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use ts_rs::TS;
+
+use crate::{
+    ArtifactId, CommandId, EpochId, PanelId, Seq, SessionId, ToolCallId, TriggerId, TurnId,
+    UiActionPayload, UiCardId, UiCardSpec, UiSurface,
+};
+
+/// Originator of a Command or Milestone resolution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "actor", rename_all = "snake_case")]
+#[ts(export)]
+pub enum Actor {
+    User {
+        client_id: String,
+    },
+    Trigger {
+        trigger_id: TriggerId,
+        label: String,
+    },
+    System,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ThinkingLevel {
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ModelConfig {
+    pub provider: String,
+    pub model_id: String,
+    pub thinking: ThinkingLevel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionMeta {
+    pub id: SessionId,
+    pub name: String,
+    pub is_home: bool,
+    pub cwd: Option<String>,
+    pub model: Option<ModelConfig>,
+    pub active_epoch: EpochId,
+    pub latest_seq: Seq,
+    pub active_turn: Option<TurnId>,
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionPatch {
+    pub name: Option<String>,
+    pub cwd: Option<Option<String>>,
+    pub model: Option<Option<ModelConfig>>,
+    pub archived: Option<bool>,
+}
+
+/// Idempotent Command submitted to `SessionEngine` / `DaemonTransport`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CommandEnvelope {
+    pub id: CommandId,
+    pub actor: Actor,
+    pub command: Command,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum Command {
+    CreateSession {
+        name: String,
+        cwd: Option<String>,
+        model: Option<ModelConfig>,
+    },
+    UpdateSession {
+        session_id: SessionId,
+        patch: SessionPatch,
+    },
+    SubmitTurn {
+        session_id: SessionId,
+        text: String,
+        attachments: Vec<ArtifactId>,
+    },
+    AbortTurn {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    PlaceCutoff {
+        session_id: SessionId,
+        label: Option<String>,
+    },
+    ResolveUiAction {
+        session_id: SessionId,
+        card_id: UiCardId,
+        action: UiActionPayload,
+    },
+    DismissPanel {
+        session_id: SessionId,
+        panel_id: PanelId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CommandAck {
+    pub command_id: CommandId,
+    pub session_id: SessionId,
+    pub commit_seq: Seq,
+    pub effect: CommandEffect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "effect", rename_all = "snake_case")]
+#[ts(export)]
+pub enum CommandEffect {
+    SessionCreated,
+    SessionUpdated,
+    TurnStarted { turn_id: TurnId, epoch_id: EpochId },
+    TurnAborted,
+    CutoffPlaced { epoch_id: EpochId },
+    UiActionResolved,
+    PanelDismissed,
+}
+
+/// Read-only queries separated from state-mutating Commands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "query", rename_all = "snake_case")]
+#[ts(export)]
+pub enum ReadQuery {
+    ListSessions,
+    HistoryPage {
+        session_id: SessionId,
+        before_seq: Seq,
+        limit: u16,
+    },
+    Artifact {
+        id: ArtifactId,
+    },
+    DaemonHealth,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "result", rename_all = "snake_case")]
+#[ts(export)]
+pub enum ReadResult {
+    Sessions {
+        sessions: Vec<SessionMeta>,
+    },
+    HistoryPage {
+        milestones: Vec<MilestoneRecord>,
+        has_more: bool,
+    },
+    Artifact {
+        id: ArtifactId,
+        mime: String,
+        content: String,
+    },
+    DaemonHealth {
+        awake_runtimes: u32,
+        session_count: u32,
+    },
+}
+
+/// Attach cursor for a Session stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "cursor", rename_all = "snake_case")]
+#[ts(export)]
+pub enum StreamCursor {
+    /// Exact reconnect catch-up for all durable Milestones strictly after `seq`.
+    After { seq: Seq },
+    /// Cold-start attach: returns at most `limit` newest Milestones plus open UI surfaces.
+    Tail { limit: u16 },
+}
+
+/// Subscription scope passed to `SessionEngine::attach` / `DaemonTransport::attach`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+#[ts(export)]
+pub enum AttachScope {
+    Workspace,
+    Session {
+        session_id: SessionId,
+        cursor: StreamCursor,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MessageRole {
+    User,
+    Assistant,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TurnOutcome {
+    Completed,
+    Aborted,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+/// Durable semantic Milestone committed to SQLite WAL before live fan-out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MilestoneRecord {
+    pub session_id: SessionId,
+    pub seq: Seq,
+    pub epoch_id: EpochId,
+    pub timestamp_ms: i64,
+    pub kind: MilestoneKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum MilestoneKind {
+    TurnStarted {
+        turn_id: TurnId,
+        actor: Actor,
+        prompt: String,
+        attachments: Vec<ArtifactId>,
+    },
+    MessageCompleted {
+        turn_id: TurnId,
+        role: MessageRole,
+        content: String,
+        thinking: Option<String>,
+        usage: TokenUsage,
+    },
+    ToolStarted {
+        turn_id: TurnId,
+        tool_call_id: ToolCallId,
+        tool_name: String,
+        args_summary: String,
+    },
+    ToolCompleted {
+        turn_id: TurnId,
+        tool_call_id: ToolCallId,
+        ok: bool,
+        output_summary: String,
+        details_ref: Option<ArtifactId>,
+    },
+    EpochCutoff {
+        new_epoch: EpochId,
+        previous_epoch: EpochId,
+        label: Option<String>,
+    },
+    UiCardEmitted {
+        turn_id: Option<TurnId>,
+        card_id: UiCardId,
+        surface: UiSurface,
+        spec: UiCardSpec,
+        blocking: bool,
+    },
+    UiActionResolved {
+        card_id: UiCardId,
+        action: UiActionPayload,
+        resolved_by: Actor,
+    },
+    TurnFinished {
+        turn_id: TurnId,
+        outcome: TurnOutcome,
+        error: Option<String>,
+        total_usage: TokenUsage,
+    },
+    SessionUpdated {
+        meta: SessionMeta,
+    },
+}
+
+/// Ephemeral high-frequency streaming chunk for an in-flight Turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeltaEvent {
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    /// Strictly monotonic per TurnId (starts at 1).
+    pub delta_seq: u64,
+    pub kind: DeltaKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "delta", rename_all = "snake_case")]
+#[ts(export)]
+pub enum DeltaKind {
+    Text {
+        chunk: String,
+    },
+    Thinking {
+        chunk: String,
+    },
+    ToolOutput {
+        tool_call_id: ToolCallId,
+        chunk: String,
+    },
+}
+
+/// In-flight Turn buffer sent during reconnect catch-up so no streamed tokens are lost or duplicated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ActiveTurnCatchUp {
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    pub epoch_id: EpochId,
+    pub started_seq: Seq,
+    pub last_delta_seq: u64,
+    pub text: String,
+    pub thinking: String,
+    pub tool_outputs: Vec<(ToolCallId, String)>,
+}
+
+/// Ordered wire frame emitted by `SessionEngine::attach` and `DaemonTransport::attach`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+#[ts(export)]
+pub enum StreamFrame {
+    WorkspaceSnapshot {
+        sessions: Vec<SessionMeta>,
+    },
+    ReplayBatch {
+        session_id: SessionId,
+        milestones: Vec<MilestoneRecord>,
+        /// Open Contextual Panels & unresolved UI Cards even when older than `Tail { limit }`.
+        active_ui: Vec<MilestoneRecord>,
+        has_more_before: bool,
+        watermark_seq: Seq,
+    },
+    ActiveTurnCatchUp(ActiveTurnCatchUp),
+    CaughtUp {
+        watermark_seq: Seq,
+    },
+    Milestone(MilestoneRecord),
+    Delta(DeltaEvent),
+}
+
+/// Canonical domain & wire errors crossing the client-daemon seam.
+#[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize, TS)]
+#[serde(tag = "code", rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProtocolError {
+    #[error("session not found: {session_id:?}")]
+    SessionNotFound { session_id: SessionId },
+    #[error("home stream is immutable and cannot be archived")]
+    HomeStreamProtected,
+    #[error("turn {turn_id:?} is already active in this session")]
+    TurnInProgress { turn_id: TurnId },
+    #[error("turn not active: {turn_id:?}")]
+    TurnNotActive { turn_id: TurnId },
+    #[error("ui card not found: {card_id:?}")]
+    UiCardNotFound { card_id: UiCardId },
+    #[error("ui card already resolved: {card_id:?}")]
+    UiCardAlreadyResolved { card_id: UiCardId },
+    #[error("artifact not found: {id:?}")]
+    ArtifactNotFound { id: ArtifactId },
+    #[error("invalid command: {reason}")]
+    InvalidCommand { reason: String },
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("agent runtime unavailable: {reason}")]
+    RuntimeUnavailable { reason: String },
+    #[error("internal daemon error: {reason}")]
+    Internal { reason: String },
+}

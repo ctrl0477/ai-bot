@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/ai-bot-protocol",
+  "crates/ai-bot-client",
+  "crates/ai-bot-daemon",
+  "crates/ai-bot-desktop",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+ai-bot-protocol = { path = "crates/ai-bot-protocol" }
+ai-bot-client = { path = "crates/ai-bot-client" }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+futures-core = "0.3"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "rustls-tls",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "migrate",
+  "macros",
+] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = { version = "11", features = ["serde-json-impl"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

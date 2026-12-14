@@ -1,0 +1,28 @@
+[package]
+name = "ai-bot-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ai-bot-protocol = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+futures-core = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ai-bot-client = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

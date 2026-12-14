@@ -1,0 +1,1449 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ai_bot_protocol::{
+    ActiveTurnCatchUp, Actor, ArtifactId, AttachScope, Command, CommandAck, CommandEffect,
+    CommandEnvelope, DeltaEvent, DeltaKind, EpochId, MilestoneKind, MilestoneRecord, ModelConfig,
+    PanelId, ProtocolError, ReadQuery, ReadResult, Seq, SessionId, SessionMeta, SessionPatch,
+    StreamCursor, StreamFrame, ToolCallId, TurnId, TurnOutcome, UiCardId, UiCardSpec, UiSurface,
+};
+use futures_core::Stream;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{Row, SqlitePool};
+use thiserror::Error;
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use uuid::Uuid;
+
+use crate::runtime::{AgentInput, AgentOutput, AgentRuntime, AgentSpawnSpec, RuntimeError};
+
+pub type EngineEventStream = Pin<Box<dyn Stream<Item = Result<StreamFrame, ProtocolError>> + Send>>;
+
+#[derive(Debug, Error)]
+pub enum EngineInitError {
+    #[error("sqlite error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub sqlite_path: PathBuf,
+    pub broadcast_capacity: usize,
+    pub idle_hibernation_after: Duration,
+}
+
+impl EngineConfig {
+    pub fn new(sqlite_path: impl Into<PathBuf>) -> Self {
+        Self {
+            sqlite_path: sqlite_path.into(),
+            broadcast_capacity: 512,
+            idle_hibernation_after: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LiveSignal {
+    Milestone(MilestoneRecord),
+    Delta(DeltaEvent),
+}
+
+struct ActiveTurnState {
+    turn_id: TurnId,
+    epoch_id: EpochId,
+    started_seq: Seq,
+    last_delta_seq: u64,
+    text: String,
+    thinking: String,
+    tool_outputs: BTreeMap<ToolCallId, String>,
+}
+
+impl ActiveTurnState {
+    fn snapshot(&self, session_id: &SessionId) -> ActiveTurnCatchUp {
+        ActiveTurnCatchUp {
+            session_id: session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            epoch_id: self.epoch_id,
+            started_seq: self.started_seq,
+            last_delta_seq: self.last_delta_seq,
+            text: self.text.clone(),
+            thinking: self.thinking.clone(),
+            tool_outputs: self
+                .tool_outputs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+}
+
+struct SessionRuntimeState {
+    latest_seq: Seq,
+    active_epoch: EpochId,
+    active_turn: Option<ActiveTurnState>,
+    agent_input: Option<mpsc::Sender<AgentInput>>,
+}
+
+struct SessionCoordinator {
+    session_id: SessionId,
+    state: Mutex<SessionRuntimeState>,
+    live_tx: broadcast::Sender<LiveSignal>,
+}
+
+struct EngineInner {
+    pool: SqlitePool,
+    runtime: Arc<dyn AgentRuntime>,
+    broadcast_capacity: usize,
+    coordinators: RwLock<HashMap<SessionId, Arc<SessionCoordinator>>>,
+    workspace_tx: broadcast::Sender<SessionMeta>,
+}
+
+/// Deep module owning Sessions, SQLite WAL Milestone durability, active-Turn catch-up,
+/// discrete Epoch Cutoffs, SDUI action resolution, and transparent Pi sidecar lifecycle.
+#[derive(Clone)]
+pub struct SessionEngine {
+    inner: Arc<EngineInner>,
+}
+
+impl SessionEngine {
+    /// Entry point 1: opens SQLite WAL, runs migrations, and guarantees the Home Stream exists.
+    pub async fn open(
+        config: EngineConfig,
+        runtime: Arc<dyn AgentRuntime>,
+    ) -> Result<Self, EngineInitError> {
+        let uri = format!("sqlite://{}", config.sqlite_path.display());
+        let opts = SqliteConnectOptions::from_str(&uri)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(opts)
+            .await?;
+
+        sqlx::migrate!("./migrations").run(&pool).await?;
+
+        let (workspace_tx, _) = broadcast::channel(128);
+        let engine = Self {
+            inner: Arc::new(EngineInner {
+                pool,
+                runtime,
+                broadcast_capacity: config.broadcast_capacity.max(16),
+                coordinators: RwLock::new(HashMap::new()),
+                workspace_tx,
+            }),
+        };
+
+        engine.ensure_home_stream().await?;
+        Ok(engine)
+    }
+
+    /// Entry point 2: executes any idempotent state-mutating Command.
+    pub async fn execute(&self, env: CommandEnvelope) -> Result<CommandAck, ProtocolError> {
+        if let Some(existing) = self.lookup_idempotency(&env.id.0).await? {
+            return Ok(existing);
+        }
+
+        let ack = match env.command {
+            Command::CreateSession { name, cwd, model } => {
+                self.handle_create_session(&env.id.0, name, cwd, model)
+                    .await?
+            }
+            Command::UpdateSession { session_id, patch } => {
+                self.handle_update_session(&env.id.0, session_id, patch)
+                    .await?
+            }
+            Command::SubmitTurn {
+                session_id,
+                text,
+                attachments,
+            } => {
+                self.handle_submit_turn(&env.id.0, env.actor, session_id, text, attachments)
+                    .await?
+            }
+            Command::AbortTurn {
+                session_id,
+                turn_id,
+            } => {
+                self.handle_abort_turn(&env.id.0, session_id, turn_id)
+                    .await?
+            }
+            Command::PlaceCutoff { session_id, label } => {
+                self.handle_place_cutoff(&env.id.0, session_id, label)
+                    .await?
+            }
+            Command::ResolveUiAction {
+                session_id,
+                card_id,
+                action,
+            } => {
+                self.handle_resolve_ui_action(&env.id.0, env.actor, session_id, card_id, action)
+                    .await?
+            }
+            Command::DismissPanel {
+                session_id,
+                panel_id,
+            } => {
+                self.handle_dismiss_panel(&env.id.0, session_id, panel_id)
+                    .await?
+            }
+        };
+
+        self.record_idempotency(&env.id.0, &ack).await?;
+        Ok(ack)
+    }
+
+    /// Entry point 3: attaches to Workspace or a Session with gapless catch-up, active-Turn
+    /// snapshot, server-side lag self-healing, and live fan-out.
+    pub async fn attach(&self, scope: AttachScope) -> Result<EngineEventStream, ProtocolError> {
+        match scope {
+            AttachScope::Workspace => self.attach_workspace().await,
+            AttachScope::Session { session_id, cursor } => {
+                self.attach_session(session_id, cursor).await
+            }
+        }
+    }
+
+    /// Entry point 4: read-only queries (`ListSessions`, `HistoryPage`, `Artifact`, `DaemonHealth`).
+    pub async fn query(&self, query: ReadQuery) -> Result<ReadResult, ProtocolError> {
+        match query {
+            ReadQuery::ListSessions => {
+                let sessions = self.load_all_sessions().await?;
+                Ok(ReadResult::Sessions { sessions })
+            }
+            ReadQuery::HistoryPage {
+                session_id,
+                before_seq,
+                limit,
+            } => {
+                let _ = self.load_session_meta(&session_id).await?;
+                let (milestones, has_more) = self
+                    .query_milestones_before(&session_id, before_seq, limit)
+                    .await?;
+                Ok(ReadResult::HistoryPage {
+                    milestones,
+                    has_more,
+                })
+            }
+            ReadQuery::Artifact { id } => {
+                let row = sqlx::query("SELECT mime, content FROM artifacts WHERE id = ?1")
+                    .bind(&id.0)
+                    .fetch_optional(&self.inner.pool)
+                    .await
+                    .map_err(internal_err)?;
+                match row {
+                    Some(r) => Ok(ReadResult::Artifact {
+                        id,
+                        mime: r.get::<String, _>("mime"),
+                        content: r.get::<String, _>("content"),
+                    }),
+                    None => Err(ProtocolError::ArtifactNotFound { id }),
+                }
+            }
+            ReadQuery::DaemonHealth => {
+                let sessions = self.load_all_sessions().await?;
+                let coords = self.inner.coordinators.read().await;
+                let mut awake = 0_u32;
+                for coord in coords.values() {
+                    if coord.state.lock().await.agent_input.is_some() {
+                        awake += 1;
+                    }
+                }
+                Ok(ReadResult::DaemonHealth {
+                    awake_runtimes: awake,
+                    session_count: sessions.len() as u32,
+                })
+            }
+        }
+    }
+
+    /// Gracefully shuts down all awake sidecars and closes the SQLite WAL pool.
+    pub async fn shutdown(&self) {
+        let coords: Vec<Arc<SessionCoordinator>> = {
+            let guard = self.inner.coordinators.read().await;
+            guard.values().cloned().collect()
+        };
+        for coord in coords {
+            let sender = coord.state.lock().await.agent_input.take();
+            if let Some(tx) = sender {
+                let _ = tx.send(AgentInput::Shutdown).await;
+            }
+        }
+        self.inner.pool.close().await;
+    }
+
+    async fn ensure_home_stream(&self) -> Result<(), EngineInitError> {
+        let now = now_ms();
+        sqlx::query(
+            "INSERT OR IGNORE INTO sessions \
+             (id, name, is_home, cwd, model_json, active_epoch, latest_seq, archived, created_at_ms, updated_at_ms) \
+             VALUES (?1, 'Home', 1, NULL, NULL, 1, 0, 0, ?2, ?2)",
+        )
+        .bind(SessionId::HOME_RAW)
+        .bind(now)
+        .execute(&self.inner.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn coordinator_for(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<SessionCoordinator>, ProtocolError> {
+        {
+            let guard = self.inner.coordinators.read().await;
+            if let Some(coord) = guard.get(session_id) {
+                return Ok(coord.clone());
+            }
+        }
+
+        let meta = self.load_session_meta(session_id).await?;
+        let mut guard = self.inner.coordinators.write().await;
+        if let Some(coord) = guard.get(session_id) {
+            return Ok(coord.clone());
+        }
+        let (live_tx, _) = broadcast::channel(self.inner.broadcast_capacity);
+        let coord = Arc::new(SessionCoordinator {
+            session_id: session_id.clone(),
+            state: Mutex::new(SessionRuntimeState {
+                latest_seq: meta.latest_seq,
+                active_epoch: meta.active_epoch,
+                active_turn: None,
+                agent_input: None,
+            }),
+            live_tx,
+        });
+        guard.insert(session_id.clone(), coord.clone());
+        Ok(coord)
+    }
+
+    async fn handle_create_session(
+        &self,
+        cmd_id: &str,
+        name: String,
+        cwd: Option<String>,
+        model: Option<ModelConfig>,
+    ) -> Result<CommandAck, ProtocolError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(ProtocolError::InvalidCommand {
+                reason: "session name cannot be empty".into(),
+            });
+        }
+        let session_id = SessionId(Uuid::new_v4().to_string());
+        let model_json = model
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(internal_err)?;
+        let now = now_ms();
+
+        sqlx::query(
+            "INSERT INTO sessions \
+             (id, name, is_home, cwd, model_json, active_epoch, latest_seq, archived, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 0, ?3, ?4, 1, 0, 0, ?5, ?5)",
+        )
+        .bind(&session_id.0)
+        .bind(trimmed)
+        .bind(&cwd)
+        .bind(&model_json)
+        .bind(now)
+        .execute(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+
+        let meta = SessionMeta {
+            id: session_id.clone(),
+            name: trimmed.to_owned(),
+            is_home: false,
+            cwd,
+            model,
+            active_epoch: EpochId::INITIAL,
+            latest_seq: Seq::ZERO,
+            active_turn: None,
+            archived: false,
+        };
+        let _ = self.inner.workspace_tx.send(meta);
+
+        Ok(CommandAck {
+            command_id: ai_bot_protocol::CommandId(cmd_id.to_owned()),
+            session_id,
+            commit_seq: Seq::ZERO,
+            effect: CommandEffect::SessionCreated,
+        })
+    }
+
+    async fn handle_update_session(
+        &self,
+        cmd_id: &str,
+        session_id: SessionId,
+        patch: SessionPatch,
+    ) -> Result<CommandAck, ProtocolError> {
+        if session_id.is_home() && patch.archived == Some(true) {
+            return Err(ProtocolError::HomeStreamProtected);
+        }
+
+        let coord = self.coordinator_for(&session_id).await?;
+        let mut meta = self.load_session_meta(&session_id).await?;
+
+        if let Some(name) = patch.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(ProtocolError::InvalidCommand {
+                    reason: "session name cannot be empty".into(),
+                });
+            }
+            meta.name = trimmed.to_owned();
+        }
+        if let Some(cwd) = patch.cwd {
+            meta.cwd = cwd;
+        }
+        if let Some(model) = patch.model {
+            meta.model = model;
+        }
+        if let Some(archived) = patch.archived {
+            meta.archived = archived;
+        }
+
+        let model_json = meta
+            .model
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(internal_err)?;
+
+        let mut guard = coord.state.lock().await;
+        sqlx::query(
+            "UPDATE sessions SET name = ?1, cwd = ?2, model_json = ?3, archived = ?4, updated_at_ms = ?5 WHERE id = ?6",
+        )
+        .bind(&meta.name)
+        .bind(&meta.cwd)
+        .bind(&model_json)
+        .bind(i64::from(meta.archived))
+        .bind(now_ms())
+        .bind(&session_id.0)
+        .execute(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+
+        meta.latest_seq = guard.latest_seq.next();
+        meta.active_turn = guard.active_turn.as_ref().map(|t| t.turn_id.clone());
+        let rec = self
+            .commit_milestone_locked(
+                &coord,
+                &mut guard,
+                MilestoneKind::SessionUpdated { meta: meta.clone() },
+            )
+            .await?;
+        let _ = self.inner.workspace_tx.send(meta);
+
+        Ok(CommandAck {
+            command_id: ai_bot_protocol::CommandId(cmd_id.to_owned()),
+            session_id,
+            commit_seq: rec.seq,
+            effect: CommandEffect::SessionUpdated,
+        })
+    }
+
+    async fn handle_submit_turn(
+        &self,
+        cmd_id: &str,
+        actor: Actor,
+        session_id: SessionId,
+        text: String,
+        attachments: Vec<ArtifactId>,
+    ) -> Result<CommandAck, ProtocolError> {
+        let coord = self.coordinator_for(&session_id).await?;
+        let meta = self.load_session_meta(&session_id).await?;
+
+        let (turn_id, epoch_id, commit_seq, agent_tx) = {
+            let mut guard = coord.state.lock().await;
+            if let Some(active) = &guard.active_turn {
+                return Err(ProtocolError::TurnInProgress {
+                    turn_id: active.turn_id.clone(),
+                });
+            }
+
+            let agent_tx = self
+                .ensure_agent_awake_locked(&coord, &mut guard, &meta)
+                .await?;
+
+            let turn_id = TurnId(Uuid::new_v4().to_string());
+            let epoch_id = guard.active_epoch;
+            let rec = self
+                .commit_milestone_locked(
+                    &coord,
+                    &mut guard,
+                    MilestoneKind::TurnStarted {
+                        turn_id: turn_id.clone(),
+                        actor,
+                        prompt: text.clone(),
+                        attachments: attachments.clone(),
+                    },
+                )
+                .await?;
+
+            guard.active_turn = Some(ActiveTurnState {
+                turn_id: turn_id.clone(),
+                epoch_id,
+                started_seq: rec.seq,
+                last_delta_seq: 0,
+                text: String::new(),
+                thinking: String::new(),
+                tool_outputs: BTreeMap::new(),
+            });
+
+            (turn_id, epoch_id, rec.seq, agent_tx)
+        };
+
+        agent_tx
+            .send(AgentInput::StartTurn {
+                turn_id: turn_id.clone(),
+                epoch_id,
+                prompt: text,
+                attachments,
+            })
+            .await
+            .map_err(|_| ProtocolError::RuntimeUnavailable {
+                reason: "agent runtime input channel closed".into(),
+            })?;
+
+        Ok(CommandAck {
+            command_id: ai_bot_protocol::CommandId(cmd_id.to_owned()),
+            session_id,
+            commit_seq,
+            effect: CommandEffect::TurnStarted { turn_id, epoch_id },
+        })
+    }
+
+    async fn handle_abort_turn(
+        &self,
+        cmd_id: &str,
+        session_id: SessionId,
+        turn_id: TurnId,
+    ) -> Result<CommandAck, ProtocolError> {
+        let coord = self.coordinator_for(&session_id).await?;
+        let (agent_tx, seq) = {
+            let guard = coord.state.lock().await;
+            let active =
+                guard
+                    .active_turn
+                    .as_ref()
+                    .ok_or_else(|| ProtocolError::TurnNotActive {
+                        turn_id: turn_id.clone(),
+                    })?;
+            if active.turn_id != turn_id {
+                return Err(ProtocolError::TurnNotActive { turn_id });
+            }
+            (guard.agent_input.clone(), guard.latest_seq)
+        };
+
+        if let Some(tx) = agent_tx {
+            let _ = tx.send(AgentInput::AbortTurn { turn_id }).await;
+        }
+
+        Ok(CommandAck {
+            command_id: ai_bot_protocol::CommandId(cmd_id.to_owned()),
+            session_id,
+            commit_seq: seq,
+            effect: CommandEffect::TurnAborted,
+        })
+    }
+
+    async fn handle_place_cutoff(
+        &self,
+        cmd_id: &str,
+        session_id: SessionId,
+        label: Option<String>,
+    ) -> Result<CommandAck, ProtocolError> {
+        let coord = self.coordinator_for(&session_id).await?;
+        let (new_epoch, commit_seq, agent_tx) = {
+            let mut guard = coord.state.lock().await;
+            if let Some(active) = &guard.active_turn {
+                return Err(ProtocolError::TurnInProgress {
+                    turn_id: active.turn_id.clone(),
+                });
+            }
+            let previous_epoch = guard.active_epoch;
+            let new_epoch = previous_epoch.next();
+            guard.active_epoch = new_epoch;
+
+            sqlx::query("UPDATE sessions SET active_epoch = ?1, updated_at_ms = ?2 WHERE id = ?3")
+                .bind(new_epoch.0 as i64)
+                .bind(now_ms())
+                .bind(&session_id.0)
+                .execute(&self.inner.pool)
+                .await
+                .map_err(internal_err)?;
+
+            let rec = self
+                .commit_milestone_locked(
+                    &coord,
+                    &mut guard,
+                    MilestoneKind::EpochCutoff {
+                        new_epoch,
+                        previous_epoch,
+                        label,
+                    },
+                )
+                .await?;
+            (new_epoch, rec.seq, guard.agent_input.clone())
+        };
+
+        if let Some(tx) = agent_tx {
+            let _ = tx.send(AgentInput::ResetEpoch { new_epoch }).await;
+        }
+
+        Ok(CommandAck {
+            command_id: ai_bot_protocol::CommandId(cmd_id.to_owned()),
+            session_id,
+            commit_seq,
+            effect: CommandEffect::CutoffPlaced {
+                epoch_id: new_epoch,
+            },
+        })
+    }
+
+    async fn handle_resolve_ui_action(
+        &self,
+        cmd_id: &str,
+        actor: Actor,
+        session_id: SessionId,
+        card_id: UiCardId,
+        action: ai_bot_protocol::UiActionPayload,
+    ) -> Result<CommandAck, ProtocolError> {
+        let coord = self.coordinator_for(&session_id).await?;
+        let (commit_seq, agent_tx) = {
+            let mut guard = coord.state.lock().await;
+            let row =
+                sqlx::query("SELECT resolved FROM ui_cards WHERE card_id = ?1 AND session_id = ?2")
+                    .bind(&card_id.0)
+                    .bind(&session_id.0)
+                    .fetch_optional(&self.inner.pool)
+                    .await
+                    .map_err(internal_err)?;
+
+            let Some(row) = row else {
+                return Err(ProtocolError::UiCardNotFound { card_id });
+            };
+            if row.get::<i64, _>("resolved") != 0 {
+                return Err(ProtocolError::UiCardAlreadyResolved { card_id });
+            }
+
+            sqlx::query("UPDATE ui_cards SET resolved = 1 WHERE card_id = ?1")
+                .bind(&card_id.0)
+                .execute(&self.inner.pool)
+                .await
+                .map_err(internal_err)?;
+
+            let rec = self
+                .commit_milestone_locked(
+                    &coord,
+                    &mut guard,
+                    MilestoneKind::UiActionResolved {
+                        card_id: card_id.clone(),
+                        action: action.clone(),
+                        resolved_by: actor,
+                    },
+                )
+                .await?;
+            (rec.seq, guard.agent_input.clone())
+        };
+
+        if let Some(tx) = agent_tx {
+            let _ = tx
+                .send(AgentInput::ResolveUiAction { card_id, action })
+                .await;
+        }
+
+        Ok(CommandAck {
+            command_id: ai_bot_protocol::CommandId(cmd_id.to_owned()),
+            session_id,
+            commit_seq,
+            effect: CommandEffect::UiActionResolved,
+        })
+    }
+
+    async fn handle_dismiss_panel(
+        &self,
+        cmd_id: &str,
+        session_id: SessionId,
+        panel_id: PanelId,
+    ) -> Result<CommandAck, ProtocolError> {
+        let coord = self.coordinator_for(&session_id).await?;
+        let mut guard = coord.state.lock().await;
+        sqlx::query("UPDATE ui_cards SET resolved = 1 WHERE session_id = ?1 AND panel_id = ?2")
+            .bind(&session_id.0)
+            .bind(&panel_id.0)
+            .execute(&self.inner.pool)
+            .await
+            .map_err(internal_err)?;
+
+        let rec = self
+            .commit_milestone_locked(
+                &coord,
+                &mut guard,
+                MilestoneKind::UiCardEmitted {
+                    turn_id: None,
+                    card_id: UiCardId(Uuid::new_v4().to_string()),
+                    surface: UiSurface::ContextualPanel {
+                        panel_id: panel_id.clone(),
+                        title: String::new(),
+                    },
+                    spec: UiCardSpec::DismissPanel { panel_id },
+                    blocking: false,
+                },
+            )
+            .await?;
+
+        Ok(CommandAck {
+            command_id: ai_bot_protocol::CommandId(cmd_id.to_owned()),
+            session_id,
+            commit_seq: rec.seq,
+            effect: CommandEffect::PanelDismissed,
+        })
+    }
+
+    async fn ensure_agent_awake_locked(
+        &self,
+        coord: &Arc<SessionCoordinator>,
+        guard: &mut SessionRuntimeState,
+        meta: &SessionMeta,
+    ) -> Result<mpsc::Sender<AgentInput>, ProtocolError> {
+        if let Some(tx) = &guard.agent_input
+            && !tx.is_closed()
+        {
+            return Ok(tx.clone());
+        }
+
+        let spec = AgentSpawnSpec {
+            session_id: coord.session_id.clone(),
+            cwd: meta.cwd.clone(),
+            model: meta.model.clone(),
+            epoch_id: guard.active_epoch,
+        };
+        let channel = self
+            .inner
+            .runtime
+            .spawn(spec)
+            .await
+            .map_err(|err: RuntimeError| ProtocolError::RuntimeUnavailable {
+                reason: err.to_string(),
+            })?;
+
+        let tx = channel.input.clone();
+        guard.agent_input = Some(channel.input);
+
+        let engine = self.clone();
+        let coord_clone = coord.clone();
+        tokio::spawn(async move {
+            engine.drive_agent_output(coord_clone, channel.output).await;
+        });
+
+        Ok(tx)
+    }
+
+    async fn drive_agent_output(
+        &self,
+        coord: Arc<SessionCoordinator>,
+        mut rx: mpsc::Receiver<AgentOutput>,
+    ) {
+        while let Some(out) = rx.recv().await {
+            match out {
+                AgentOutput::Delta { turn_id, kind } => {
+                    let mut guard = coord.state.lock().await;
+                    let Some(active) = guard.active_turn.as_mut() else {
+                        continue;
+                    };
+                    if active.turn_id != turn_id {
+                        continue;
+                    }
+                    active.last_delta_seq += 1;
+                    match &kind {
+                        DeltaKind::Text { chunk } => active.text.push_str(chunk),
+                        DeltaKind::Thinking { chunk } => active.thinking.push_str(chunk),
+                        DeltaKind::ToolOutput {
+                            tool_call_id,
+                            chunk,
+                        } => {
+                            active
+                                .tool_outputs
+                                .entry(tool_call_id.clone())
+                                .or_default()
+                                .push_str(chunk);
+                        }
+                    }
+                    let ev = DeltaEvent {
+                        session_id: coord.session_id.clone(),
+                        turn_id,
+                        delta_seq: active.last_delta_seq,
+                        kind,
+                    };
+                    let _ = coord.live_tx.send(LiveSignal::Delta(ev));
+                }
+                AgentOutput::ToolStarted {
+                    turn_id,
+                    tool_call_id,
+                    tool_name,
+                    args_summary,
+                } => {
+                    let mut guard = coord.state.lock().await;
+                    let _ = self
+                        .commit_milestone_locked(
+                            &coord,
+                            &mut guard,
+                            MilestoneKind::ToolStarted {
+                                turn_id,
+                                tool_call_id,
+                                tool_name,
+                                args_summary,
+                            },
+                        )
+                        .await;
+                }
+                AgentOutput::ToolCompleted {
+                    turn_id,
+                    tool_call_id,
+                    ok,
+                    output_summary,
+                    full_output,
+                } => {
+                    let details_ref = if let Some((mime, content)) = full_output {
+                        self.store_artifact(&mime, &content).await.ok()
+                    } else {
+                        None
+                    };
+                    let mut guard = coord.state.lock().await;
+                    let _ = self
+                        .commit_milestone_locked(
+                            &coord,
+                            &mut guard,
+                            MilestoneKind::ToolCompleted {
+                                turn_id,
+                                tool_call_id,
+                                ok,
+                                output_summary,
+                                details_ref,
+                            },
+                        )
+                        .await;
+                }
+                AgentOutput::MessageCompleted {
+                    turn_id,
+                    role,
+                    content,
+                    thinking,
+                    usage,
+                } => {
+                    let mut guard = coord.state.lock().await;
+                    let _ = self
+                        .commit_milestone_locked(
+                            &coord,
+                            &mut guard,
+                            MilestoneKind::MessageCompleted {
+                                turn_id,
+                                role,
+                                content,
+                                thinking,
+                                usage,
+                            },
+                        )
+                        .await;
+                }
+                AgentOutput::UiCardRequested {
+                    turn_id,
+                    card_id,
+                    surface,
+                    spec,
+                    blocking,
+                } => {
+                    let mut guard = coord.state.lock().await;
+                    let surface_kind = match &surface {
+                        UiSurface::InlineCard => "inline_card",
+                        UiSurface::ContextualPanel { .. } => "contextual_panel",
+                        UiSurface::ModalDialog => "modal_dialog",
+                    };
+                    let panel_id = match &surface {
+                        UiSurface::ContextualPanel { panel_id, .. } => Some(panel_id.0.clone()),
+                        _ => None,
+                    };
+                    let next_seq = guard.latest_seq.next();
+                    if matches!(spec, UiCardSpec::DismissPanel { .. }) {
+                        if let Some(pid) = &panel_id {
+                            let _ = sqlx::query(
+                                "UPDATE ui_cards SET resolved = 1 WHERE session_id = ?1 AND panel_id = ?2",
+                            )
+                            .bind(&coord.session_id.0)
+                            .bind(pid)
+                            .execute(&self.inner.pool)
+                            .await;
+                        }
+                    } else {
+                        let _ = sqlx::query(
+                            "INSERT OR REPLACE INTO ui_cards (card_id, session_id, surface_kind, panel_id, emitted_seq, resolved) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                        )
+                        .bind(&card_id.0)
+                        .bind(&coord.session_id.0)
+                        .bind(surface_kind)
+                        .bind(&panel_id)
+                        .bind(next_seq.0 as i64)
+                        .execute(&self.inner.pool)
+                        .await;
+                    }
+                    let _ = self
+                        .commit_milestone_locked(
+                            &coord,
+                            &mut guard,
+                            MilestoneKind::UiCardEmitted {
+                                turn_id,
+                                card_id,
+                                surface,
+                                spec,
+                                blocking,
+                            },
+                        )
+                        .await;
+                }
+                AgentOutput::TurnFinished {
+                    turn_id,
+                    outcome,
+                    error,
+                    total_usage,
+                } => {
+                    let mut guard = coord.state.lock().await;
+                    if guard
+                        .active_turn
+                        .as_ref()
+                        .is_some_and(|t| t.turn_id == turn_id)
+                    {
+                        guard.active_turn = None;
+                    }
+                    let _ = self
+                        .commit_milestone_locked(
+                            &coord,
+                            &mut guard,
+                            MilestoneKind::TurnFinished {
+                                turn_id,
+                                outcome,
+                                error,
+                                total_usage,
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+
+        // Sidecar exited: mark any still-active Turn as Failed cleanly.
+        let mut guard = coord.state.lock().await;
+        guard.agent_input = None;
+        if let Some(active) = guard.active_turn.take() {
+            let _ = self
+                .commit_milestone_locked(
+                    &coord,
+                    &mut guard,
+                    MilestoneKind::TurnFinished {
+                        turn_id: active.turn_id,
+                        outcome: TurnOutcome::Failed,
+                        error: Some("agent runtime exited unexpectedly".into()),
+                        total_usage: ai_bot_protocol::TokenUsage::default(),
+                    },
+                )
+                .await;
+        }
+    }
+
+    /// Allocates strictly monotonic `Seq`, commits to SQLite WAL, then broadcasts live.
+    async fn commit_milestone_locked(
+        &self,
+        coord: &SessionCoordinator,
+        guard: &mut SessionRuntimeState,
+        kind: MilestoneKind,
+    ) -> Result<MilestoneRecord, ProtocolError> {
+        let next_seq = guard.latest_seq.next();
+        let now = now_ms();
+        let record = MilestoneRecord {
+            session_id: coord.session_id.clone(),
+            seq: next_seq,
+            epoch_id: guard.active_epoch,
+            timestamp_ms: now,
+            kind,
+        };
+        let kind_json = serde_json::to_string(&record.kind).map_err(internal_err)?;
+
+        let mut tx = self.inner.pool.begin().await.map_err(internal_err)?;
+        sqlx::query(
+            "INSERT INTO milestones (session_id, seq, epoch_id, timestamp_ms, kind_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(&record.session_id.0)
+        .bind(record.seq.0 as i64)
+        .bind(record.epoch_id.0 as i64)
+        .bind(record.timestamp_ms)
+        .bind(&kind_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_err)?;
+
+        sqlx::query("UPDATE sessions SET latest_seq = ?1, updated_at_ms = ?2 WHERE id = ?3")
+            .bind(record.seq.0 as i64)
+            .bind(now)
+            .bind(&record.session_id.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal_err)?;
+
+        tx.commit().await.map_err(internal_err)?;
+
+        guard.latest_seq = next_seq;
+        let _ = coord.live_tx.send(LiveSignal::Milestone(record.clone()));
+        Ok(record)
+    }
+
+    async fn attach_workspace(&self) -> Result<EngineEventStream, ProtocolError> {
+        let mut rx = self.inner.workspace_tx.subscribe();
+        let sessions = self.load_all_sessions().await?;
+        let (tx, out_rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            if tx
+                .send(Ok(StreamFrame::WorkspaceSnapshot { sessions }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            while let Ok(meta) = rx.recv().await {
+                let frame = StreamFrame::Milestone(MilestoneRecord {
+                    session_id: meta.id.clone(),
+                    seq: meta.latest_seq,
+                    epoch_id: meta.active_epoch,
+                    timestamp_ms: now_ms(),
+                    kind: MilestoneKind::SessionUpdated { meta },
+                });
+                if tx.send(Ok(frame)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Box::pin(ReceiverStream(out_rx)))
+    }
+
+    async fn attach_session(
+        &self,
+        session_id: SessionId,
+        cursor: StreamCursor,
+    ) -> Result<EngineEventStream, ProtocolError> {
+        let coord = self.coordinator_for(&session_id).await?;
+        // Subscribe BEFORE snapshotting so zero events are missed between SQLite and live tail.
+        let mut live_rx = coord.live_tx.subscribe();
+
+        let (watermark_seq, active_snap) = {
+            let guard = coord.state.lock().await;
+            (
+                guard.latest_seq,
+                guard.active_turn.as_ref().map(|t| t.snapshot(&session_id)),
+            )
+        };
+
+        let (milestones, has_more_before) = match cursor {
+            StreamCursor::After { seq } => {
+                let items = self
+                    .query_milestones_range(&session_id, seq, watermark_seq)
+                    .await?;
+                (items, false)
+            }
+            StreamCursor::Tail { limit } => {
+                self.query_milestones_tail(&session_id, watermark_seq, limit)
+                    .await?
+            }
+        };
+        let active_ui = self.query_open_ui_milestones(&session_id).await?;
+
+        let (tx, out_rx) = mpsc::channel(128);
+        let engine = self.clone();
+        let coord_clone = coord.clone();
+        tokio::spawn(async move {
+            let mut last_durable_seq = watermark_seq;
+            let mut snap_turn_id = active_snap.as_ref().map(|s| s.turn_id.clone());
+            let mut snap_delta_seq = active_snap.as_ref().map(|s| s.last_delta_seq).unwrap_or(0);
+
+            if tx
+                .send(Ok(StreamFrame::ReplayBatch {
+                    session_id: session_id.clone(),
+                    milestones,
+                    active_ui,
+                    has_more_before,
+                    watermark_seq,
+                }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if let Some(snap) = active_snap
+                && tx
+                    .send(Ok(StreamFrame::ActiveTurnCatchUp(snap)))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            if tx
+                .send(Ok(StreamFrame::CaughtUp { watermark_seq }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            loop {
+                match live_rx.recv().await {
+                    Ok(LiveSignal::Milestone(rec)) => {
+                        if rec.seq <= last_durable_seq {
+                            continue;
+                        }
+                        last_durable_seq = rec.seq;
+                        if matches!(rec.kind, MilestoneKind::TurnFinished { .. }) {
+                            snap_turn_id = None;
+                            snap_delta_seq = 0;
+                        }
+                        if tx.send(Ok(StreamFrame::Milestone(rec))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(LiveSignal::Delta(delta)) => {
+                        if snap_turn_id.as_ref() == Some(&delta.turn_id)
+                            && delta.delta_seq <= snap_delta_seq
+                        {
+                            continue;
+                        }
+                        if tx.send(Ok(StreamFrame::Delta(delta))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Server-side lag self-healing: re-read SQLite from last_durable_seq + fresh snapshot.
+                        let (new_watermark, fresh_snap) = {
+                            let guard = coord_clone.state.lock().await;
+                            (
+                                guard.latest_seq,
+                                guard.active_turn.as_ref().map(|t| t.snapshot(&session_id)),
+                            )
+                        };
+                        let Ok(missed) = engine
+                            .query_milestones_range(&session_id, last_durable_seq, new_watermark)
+                            .await
+                        else {
+                            break;
+                        };
+                        let Ok(open_ui) = engine.query_open_ui_milestones(&session_id).await else {
+                            break;
+                        };
+                        last_durable_seq = new_watermark;
+                        snap_turn_id = fresh_snap.as_ref().map(|s| s.turn_id.clone());
+                        snap_delta_seq = fresh_snap.as_ref().map(|s| s.last_delta_seq).unwrap_or(0);
+
+                        if tx
+                            .send(Ok(StreamFrame::ReplayBatch {
+                                session_id: session_id.clone(),
+                                milestones: missed,
+                                active_ui: open_ui,
+                                has_more_before: false,
+                                watermark_seq: new_watermark,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if let Some(snap) = fresh_snap
+                            && tx
+                                .send(Ok(StreamFrame::ActiveTurnCatchUp(snap)))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                        if tx
+                            .send(Ok(StreamFrame::CaughtUp {
+                                watermark_seq: new_watermark,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        Ok(Box::pin(ReceiverStream(out_rx)))
+    }
+
+    async fn lookup_idempotency(&self, cmd_id: &str) -> Result<Option<CommandAck>, ProtocolError> {
+        let row = sqlx::query("SELECT ack_json FROM command_idempotency WHERE command_id = ?1")
+            .bind(cmd_id)
+            .fetch_optional(&self.inner.pool)
+            .await
+            .map_err(internal_err)?;
+        match row {
+            Some(r) => {
+                let raw: String = r.get("ack_json");
+                let ack = serde_json::from_str(&raw).map_err(internal_err)?;
+                Ok(Some(ack))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn record_idempotency(
+        &self,
+        cmd_id: &str,
+        ack: &CommandAck,
+    ) -> Result<(), ProtocolError> {
+        let raw = serde_json::to_string(ack).map_err(internal_err)?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO command_idempotency (command_id, ack_json, created_at_ms) \
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(cmd_id)
+        .bind(&raw)
+        .bind(now_ms())
+        .execute(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+        Ok(())
+    }
+
+    async fn store_artifact(&self, mime: &str, content: &str) -> Result<ArtifactId, ProtocolError> {
+        let id = ArtifactId(Uuid::new_v4().to_string());
+        sqlx::query(
+            "INSERT INTO artifacts (id, mime, content, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(&id.0)
+        .bind(mime)
+        .bind(content)
+        .bind(now_ms())
+        .execute(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+        Ok(id)
+    }
+
+    async fn load_session_meta(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionMeta, ProtocolError> {
+        let row = sqlx::query(
+            "SELECT id, name, is_home, cwd, model_json, active_epoch, latest_seq, archived \
+             FROM sessions WHERE id = ?1",
+        )
+        .bind(&session_id.0)
+        .fetch_optional(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+
+        let Some(row) = row else {
+            return Err(ProtocolError::SessionNotFound {
+                session_id: session_id.clone(),
+            });
+        };
+        let mut meta = decode_session_row(&row)?;
+        if let Some(coord) = self.inner.coordinators.read().await.get(session_id) {
+            meta.active_turn = coord
+                .state
+                .lock()
+                .await
+                .active_turn
+                .as_ref()
+                .map(|t| t.turn_id.clone());
+        }
+        Ok(meta)
+    }
+
+    async fn load_all_sessions(&self) -> Result<Vec<SessionMeta>, ProtocolError> {
+        let rows = sqlx::query(
+            "SELECT id, name, is_home, cwd, model_json, active_epoch, latest_seq, archived \
+             FROM sessions ORDER BY is_home DESC, updated_at_ms DESC",
+        )
+        .fetch_all(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+
+        let coords = self.inner.coordinators.read().await;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut meta = decode_session_row(&row)?;
+            if let Some(coord) = coords.get(&meta.id) {
+                meta.active_turn = coord
+                    .state
+                    .lock()
+                    .await
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.turn_id.clone());
+            }
+            out.push(meta);
+        }
+        Ok(out)
+    }
+
+    async fn query_milestones_range(
+        &self,
+        session_id: &SessionId,
+        after_seq: Seq,
+        up_to_seq: Seq,
+    ) -> Result<Vec<MilestoneRecord>, ProtocolError> {
+        let rows = sqlx::query(
+            "SELECT session_id, seq, epoch_id, timestamp_ms, kind_json FROM milestones \
+             WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq ASC",
+        )
+        .bind(&session_id.0)
+        .bind(after_seq.0 as i64)
+        .bind(up_to_seq.0 as i64)
+        .fetch_all(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+        rows.iter().map(decode_milestone_row).collect()
+    }
+
+    async fn query_milestones_tail(
+        &self,
+        session_id: &SessionId,
+        up_to_seq: Seq,
+        limit: u16,
+    ) -> Result<(Vec<MilestoneRecord>, bool), ProtocolError> {
+        let fetch_limit = i64::from(limit.max(1)) + 1;
+        let rows = sqlx::query(
+            "SELECT session_id, seq, epoch_id, timestamp_ms, kind_json FROM milestones \
+             WHERE session_id = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
+        )
+        .bind(&session_id.0)
+        .bind(up_to_seq.0 as i64)
+        .bind(fetch_limit)
+        .fetch_all(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+
+        let has_more = rows.len() > usize::from(limit.max(1));
+        let mut records: Vec<MilestoneRecord> = rows
+            .iter()
+            .take(usize::from(limit.max(1)))
+            .map(decode_milestone_row)
+            .collect::<Result<_, _>>()?;
+        records.reverse();
+        Ok((records, has_more))
+    }
+
+    async fn query_milestones_before(
+        &self,
+        session_id: &SessionId,
+        before_seq: Seq,
+        limit: u16,
+    ) -> Result<(Vec<MilestoneRecord>, bool), ProtocolError> {
+        let fetch_limit = i64::from(limit.max(1)) + 1;
+        let rows = sqlx::query(
+            "SELECT session_id, seq, epoch_id, timestamp_ms, kind_json FROM milestones \
+             WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+        )
+        .bind(&session_id.0)
+        .bind(before_seq.0 as i64)
+        .bind(fetch_limit)
+        .fetch_all(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+
+        let has_more = rows.len() > usize::from(limit.max(1));
+        let mut records: Vec<MilestoneRecord> = rows
+            .iter()
+            .take(usize::from(limit.max(1)))
+            .map(decode_milestone_row)
+            .collect::<Result<_, _>>()?;
+        records.reverse();
+        Ok((records, has_more))
+    }
+
+    async fn query_open_ui_milestones(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<MilestoneRecord>, ProtocolError> {
+        let rows = sqlx::query(
+            "SELECT m.session_id, m.seq, m.epoch_id, m.timestamp_ms, m.kind_json \
+             FROM milestones m \
+             INNER JOIN ui_cards u ON u.session_id = m.session_id AND u.emitted_seq = m.seq \
+             WHERE u.session_id = ?1 AND u.resolved = 0 \
+             ORDER BY m.seq ASC",
+        )
+        .bind(&session_id.0)
+        .fetch_all(&self.inner.pool)
+        .await
+        .map_err(internal_err)?;
+        rows.iter().map(decode_milestone_row).collect()
+    }
+}
+
+struct ReceiverStream<T>(mpsc::Receiver<T>);
+
+impl<T> Stream for ReceiverStream<T> {
+    type Item = T;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn decode_session_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionMeta, ProtocolError> {
+    let model_json: Option<String> = row.get("model_json");
+    let model = model_json
+        .map(|raw| serde_json::from_str::<ModelConfig>(&raw))
+        .transpose()
+        .map_err(internal_err)?;
+    Ok(SessionMeta {
+        id: SessionId(row.get("id")),
+        name: row.get("name"),
+        is_home: row.get::<i64, _>("is_home") != 0,
+        cwd: row.get("cwd"),
+        model,
+        active_epoch: EpochId(row.get::<i64, _>("active_epoch") as u64),
+        latest_seq: Seq(row.get::<i64, _>("latest_seq") as u64),
+        active_turn: None,
+        archived: row.get::<i64, _>("archived") != 0,
+    })
+}
+
+fn decode_milestone_row(row: &sqlx::sqlite::SqliteRow) -> Result<MilestoneRecord, ProtocolError> {
+    let kind_json: String = row.get("kind_json");
+    let kind: MilestoneKind = serde_json::from_str(&kind_json).map_err(internal_err)?;
+    Ok(MilestoneRecord {
+        session_id: SessionId(row.get("session_id")),
+        seq: Seq(row.get::<i64, _>("seq") as u64),
+        epoch_id: EpochId(row.get::<i64, _>("epoch_id") as u64),
+        timestamp_ms: row.get("timestamp_ms"),
+        kind,
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn internal_err(err: impl std::fmt::Display) -> ProtocolError {
+    ProtocolError::Internal {
+        reason: err.to_string(),
+    }
+}
