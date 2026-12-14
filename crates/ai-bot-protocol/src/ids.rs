@@ -66,7 +66,7 @@ pub struct TurnId(pub String);
 pub struct CommandId(pub String);
 
 /// Unique identifier for an emitted UI Card or native Pi dialog request.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UiCardId(pub String);
 
@@ -86,6 +86,6 @@ pub struct TriggerId(pub String);
 pub struct ToolCallId(pub String);
 
 /// Out-of-band identifier for bulky payloads (tool output, diffs, attachments).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ArtifactId(pub String);
