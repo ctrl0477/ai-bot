@@ -1,10 +1,11 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Full quality gate across Rust and TOML
+# Full quality gate across Rust, TypeScript, and TOML
 check:
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo nextest run --workspace
+    cd packages/pi-bridge && npm run check
     taplo fmt --check
     taplo check
     cargo deny check

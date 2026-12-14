@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ai_bot_client::{
     BuiltinPreset, Colourscheme, ConnectionState, ContextualPanelView, PendingCardView, Rgba,
-    SessionView,
+    SessionTelemetry, SessionView,
 };
 use ai_bot_protocol::{
-    Actor, ArtifactId, ButtonTone, EpochId, MessageRole, MilestoneKind, NativeDialogSpec, PanelId,
-    Seq, SessionId, SessionMeta, TextRole, ThemeToken, ToolCallId, TurnId, TurnOutcome,
-    UiActionPayload, UiCardId, UiCardSpec, UiNode, UiSurface,
+    Actor, ArtifactId, ButtonTone, CutoffReason, EpochId, MemoryOverview, MemoryTopicContent,
+    MessageRole, MilestoneKind, NativeDialogSpec, PanelId, Seq, SessionId, SessionMeta, TextRole,
+    ThemeToken, ToolCallId, TurnId, TurnOutcome, UiActionPayload, UiCardId, UiCardSpec, UiNode,
+    UiSurface,
 };
 
 use crate::markdown::{MarkdownBlock, parse_markdown, spans_to_plain_text};
@@ -52,6 +53,7 @@ impl GpuiTheme {
 pub struct DisclosureState {
     pub expanded_tools: BTreeSet<ToolCallId>,
     pub expanded_thinking: BTreeSet<Seq>,
+    pub expanded_cutoffs: BTreeSet<Seq>,
     pub active_thinking_expanded: bool,
     pub collapsible_overrides: BTreeMap<String, bool>,
 }
@@ -85,6 +87,20 @@ impl DisclosureState {
         }
     }
 
+    pub fn is_cutoff_expanded(&self, seq: Seq) -> bool {
+        self.expanded_cutoffs.contains(&seq)
+    }
+
+    pub fn toggle_cutoff(&mut self, seq: Seq) -> bool {
+        if self.expanded_cutoffs.contains(&seq) {
+            self.expanded_cutoffs.remove(&seq);
+            false
+        } else {
+            self.expanded_cutoffs.insert(seq);
+            true
+        }
+    }
+
     pub fn is_collapsible_open(&self, key: &str, default_open: bool) -> bool {
         self.collapsible_overrides
             .get(key)
@@ -96,6 +112,47 @@ impl DisclosureState {
         let next = !self.is_collapsible_open(&key, default_open);
         self.collapsible_overrides.insert(key, next);
         next
+    }
+}
+
+/// Collapsible Markdown Memory inspector drawer state (collapsed by default).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryInspectorView {
+    pub open: bool,
+    pub loading: bool,
+    pub overview: Option<MemoryOverview>,
+    pub selected_topic: Option<MemoryTopicContent>,
+    pub loading_topic: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Formats a token count compactly (e.g. `142.0k`, `2.4k`, `850`).
+pub fn format_token_count(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Formats subtle active-Epoch token & prompt-cache telemetry for the header status pill.
+pub fn format_telemetry_summary(telemetry: &SessionTelemetry) -> Option<String> {
+    let mut parts = Vec::new();
+    if telemetry.last_context_tokens > 0 {
+        parts.push(format!(
+            "{} ctx",
+            format_token_count(telemetry.last_context_tokens)
+        ));
+    }
+    if let Some(pct) = telemetry.cache_hit_percent {
+        parts.push(format!("{pct}% cached"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
     }
 }
 
@@ -236,6 +293,11 @@ pub enum StreamEntry {
         previous_epoch: EpochId,
         new_epoch: EpochId,
         label: Option<String>,
+        reason: CutoffReason,
+        summary: Option<String>,
+        tokens_before: Option<u64>,
+        tokens_after: Option<u64>,
+        summary_expanded: bool,
     },
     InlineCard {
         seq: Seq,
@@ -269,12 +331,14 @@ pub struct WorkspaceFrame {
     pub active_session_id: SessionId,
     pub active_session_name: String,
     pub active_epoch: EpochId,
+    pub telemetry: SessionTelemetry,
     pub connection: ConnectionState,
     pub has_more_before: bool,
     pub entries: Vec<StreamEntry>,
     pub active_stream: Option<ActiveStreamView>,
     pub modal_dialogs: Vec<PendingCardView>,
     pub contextual_panels: Vec<ContextualPanelView>,
+    pub memory: MemoryInspectorView,
     pub pending_card_ids: BTreeSet<UiCardId>,
     pub preset: BuiltinPreset,
     pub disclosure: DisclosureState,
@@ -282,6 +346,11 @@ pub struct WorkspaceFrame {
 }
 
 impl WorkspaceFrame {
+    /// Attaches collapsible Memory Inspector drawer state to a projected `WorkspaceFrame`.
+    pub fn with_memory(mut self, memory: MemoryInspectorView) -> Self {
+        self.memory = memory;
+        self
+    }
     /// Projects a `SessionView` + local progressive-disclosure & form state into a renderable frame.
     pub fn project(
         sessions: Vec<SessionMeta>,
@@ -309,11 +378,8 @@ impl WorkspaceFrame {
                 }
             });
 
-        let active_epoch = view
-            .meta
-            .as_ref()
-            .map(|m| m.active_epoch)
-            .unwrap_or(EpochId::INITIAL);
+        let telemetry = view.telemetry();
+        let active_epoch = telemetry.active_epoch;
 
         // Index resolved UI actions by card_id for inline summary pills.
         let mut resolved_actions: BTreeMap<UiCardId, String> = BTreeMap::new();
@@ -457,12 +523,21 @@ impl WorkspaceFrame {
                     new_epoch,
                     previous_epoch,
                     label,
+                    reason,
+                    summary,
+                    tokens_before,
+                    tokens_after,
                 } => {
                     entries.push(StreamEntry::EpochDivider {
                         seq: rec.seq,
                         previous_epoch: *previous_epoch,
                         new_epoch: *new_epoch,
                         label: label.clone(),
+                        reason: *reason,
+                        summary: summary.clone(),
+                        tokens_before: *tokens_before,
+                        tokens_after: *tokens_after,
+                        summary_expanded: disclosure.is_cutoff_expanded(rec.seq),
                     });
                 }
                 MilestoneKind::UiCardEmitted {
@@ -528,12 +603,14 @@ impl WorkspaceFrame {
             active_session_id: view.session_id.clone(),
             active_session_name,
             active_epoch,
+            telemetry,
             connection: view.connection.clone(),
             has_more_before: view.has_more_before,
             entries,
             active_stream,
             modal_dialogs,
             contextual_panels,
+            memory: MemoryInspectorView::default(),
             pending_card_ids: pending_ids,
             preset,
             disclosure: disclosure.clone(),
@@ -570,18 +647,25 @@ pub struct RenderedSnapshot {
     pub accent_rgba: Rgba,
     pub session_name: String,
     pub active_epoch: EpochId,
+    pub telemetry_summary: Option<String>,
     pub has_more_before: bool,
     pub stream_lines: Vec<String>,
     pub modal_titles: Vec<String>,
     pub panel_titles: Vec<(PanelId, String)>,
+    pub memory_lines: Vec<String>,
     pub resolved_tokens_used: BTreeSet<ThemeToken>,
 }
 
 impl RenderedSnapshot {
     pub fn to_pretty_text(&self) -> String {
         let mut lines = Vec::new();
+        let telemetry = self
+            .telemetry_summary
+            .as_deref()
+            .map(|t| format!(" telemetry=[{t}]"))
+            .unwrap_or_default();
         lines.push(format!(
-            "[header] session={} epoch={} theme={} has_more={}",
+            "[header] session={} epoch={} theme={} has_more={}{telemetry}",
             self.session_name, self.active_epoch.0, self.colourscheme_id, self.has_more_before
         ));
         for line in &self.stream_lines {
@@ -589,6 +673,9 @@ impl RenderedSnapshot {
         }
         for (panel_id, title) in &self.panel_titles {
             lines.push(format!("[panel:{}] {}", panel_id.0, title));
+        }
+        for line in &self.memory_lines {
+            lines.push(line.clone());
         }
         for title in &self.modal_titles {
             lines.push(format!("[modal] {title}"));
@@ -695,17 +782,43 @@ impl UiRenderer for HeadlessSnapshotAdapter {
                     previous_epoch,
                     new_epoch,
                     label,
+                    reason,
+                    summary,
+                    tokens_before,
+                    tokens_after,
+                    summary_expanded,
                     ..
                 } => {
-                    resolve(scheme, ThemeToken::AccentPrimary, &mut used);
+                    let token = if matches!(reason, CutoffReason::Manual) {
+                        ThemeToken::AccentPrimary
+                    } else {
+                        ThemeToken::StatusInfo
+                    };
+                    resolve(scheme, token, &mut used);
                     let suffix = label
                         .as_deref()
                         .map(|l| format!(" · {l}"))
                         .unwrap_or_default();
+                    let reduction = match (tokens_before, tokens_after) {
+                        (Some(b), Some(a)) => format!(
+                            " ({} -> {} tok)",
+                            format_token_count(*b),
+                            format_token_count(*a)
+                        ),
+                        (Some(b), None) => format!(" ({} tok)", format_token_count(*b)),
+                        _ => String::new(),
+                    };
                     stream_lines.push(format!(
-                        "[cutoff] Epoch {} -> Epoch {}{suffix}",
+                        "[cutoff] Epoch {} -> Epoch {}{suffix}{reduction}",
                         previous_epoch.0, new_epoch.0
                     ));
+                    if let Some(text) = summary {
+                        if *summary_expanded {
+                            stream_lines.push(format!("  [cutoff-summary:open] {text}"));
+                        } else {
+                            stream_lines.push("  [cutoff-summary:collapsed]".into());
+                        }
+                    }
                 }
                 StreamEntry::InlineCard {
                     card_id,
@@ -780,6 +893,49 @@ impl UiRenderer for HeadlessSnapshotAdapter {
             })
             .collect();
 
+        let telemetry_summary = format_telemetry_summary(&frame.telemetry);
+        if let Some(pct) = frame.telemetry.cache_hit_percent {
+            let token = if pct >= 60 {
+                ThemeToken::StatusSuccess
+            } else {
+                ThemeToken::FgMuted
+            };
+            resolve(scheme, token, &mut used);
+        }
+
+        let mut memory_lines = Vec::new();
+        if frame.memory.open {
+            resolve(scheme, ThemeToken::BgSurface, &mut used);
+            resolve(scheme, ThemeToken::FgSecondary, &mut used);
+            if frame.memory.loading {
+                memory_lines.push("[memory] loading".into());
+            } else if let Some(err) = &frame.memory.error {
+                resolve(scheme, ThemeToken::StatusError, &mut used);
+                memory_lines.push(format!("[memory:error] {err}"));
+            } else if let Some(overview) = &frame.memory.overview {
+                memory_lines.push(format!(
+                    "[memory:core] {}/{} lines · {}/{} bytes",
+                    overview.core_lines,
+                    overview.bounds.max_core_lines,
+                    overview.core_bytes,
+                    overview.bounds.max_core_bytes,
+                ));
+                for topic in &overview.topics {
+                    memory_lines.push(format!(
+                        "[memory:topic:{}] {} ({} lines)",
+                        topic.slug, topic.title, topic.lines
+                    ));
+                }
+                if let Some(selected) = &frame.memory.selected_topic {
+                    memory_lines.push(format!(
+                        "[memory:topic-open:{}] {}",
+                        selected.slug,
+                        selected.content.trim()
+                    ));
+                }
+            }
+        }
+
         RenderedSnapshot {
             colourscheme_id: scheme.id.clone(),
             canvas_rgba,
@@ -787,10 +943,12 @@ impl UiRenderer for HeadlessSnapshotAdapter {
             accent_rgba,
             session_name: frame.active_session_name.clone(),
             active_epoch: frame.active_epoch,
+            telemetry_summary,
             has_more_before: frame.has_more_before,
             stream_lines,
             modal_titles,
             panel_titles,
+            memory_lines,
             resolved_tokens_used: used,
         }
     }

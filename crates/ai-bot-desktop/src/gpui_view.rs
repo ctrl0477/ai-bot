@@ -6,8 +6,8 @@ use ai_bot_client::{
     PendingCardView, SessionView,
 };
 use ai_bot_protocol::{
-    ArtifactId, ButtonTone, NativeDialogSpec, PanelId, Seq, SessionId, SessionMeta, StackDirection,
-    TextRole, ThemeToken, ToolCallId, TurnOutcome, UiCardId, UiCardSpec, UiNode,
+    ArtifactId, ButtonTone, CutoffReason, NativeDialogSpec, PanelId, Seq, SessionId, SessionMeta,
+    StackDirection, TextRole, ThemeToken, ToolCallId, TurnOutcome, UiCardId, UiCardSpec, UiNode,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable, FontStyle,
@@ -19,10 +19,11 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::daemon_launcher::{DaemonConnection, LaunchConfig};
-use crate::markdown::{InlineSpan, MarkdownBlock};
+use crate::markdown::{InlineSpan, MarkdownBlock, parse_markdown};
 use crate::renderer::{
-    ActiveStreamView, ArtifactLoadState, CardFormState, DisclosureState, GpuiTheme, StreamEntry,
-    ToolPillStatus, UiRenderer, WorkspaceFrame,
+    ActiveStreamView, ArtifactLoadState, CardFormState, DisclosureState, GpuiTheme,
+    MemoryInspectorView, StreamEntry, ToolPillStatus, UiRenderer, WorkspaceFrame,
+    format_telemetry_summary, format_token_count,
 };
 use crate::text_input::{TextInput, TextInputEvent};
 
@@ -34,6 +35,12 @@ pub enum UiActionCommand {
     CreateSession,
     SwitchPreset(BuiltinPreset),
     PlaceCutoff,
+    CompactSession,
+    ToggleCutoffSummary(Seq),
+    ToggleMemoryDrawer,
+    RefreshMemory,
+    SelectMemoryTopic(String),
+    ClearSelectedMemoryTopic,
     LoadOlderHistory,
     ToggleTool {
         call_id: ToolCallId,
@@ -252,37 +259,103 @@ impl GpuiRenderer {
             );
         }
 
+        let telemetry_text = format_telemetry_summary(&frame.telemetry);
+        let cache_good = frame.telemetry.cache_hit_percent.is_some_and(|p| p >= 60);
+        let is_turn_active = frame.active_stream.is_some();
+
+        let mut status_pill = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme.color(ThemeToken::BgCanvas))
+            .border_1()
+            .border_color(theme.color(ThemeToken::BorderSubtle))
+            .child(
+                div()
+                    .size(px(7.0))
+                    .rounded_full()
+                    .bg(theme.color(conn_token)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.color(ThemeToken::FgSecondary))
+                    .child(format!("{conn_label} · Epoch {}", frame.active_epoch.0)),
+            );
+
+        if let Some(telemetry_label) = telemetry_text {
+            let tele_color = if cache_good {
+                ThemeToken::StatusSuccess
+            } else {
+                ThemeToken::FgMuted
+            };
+            status_pill = status_pill.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.color(tele_color))
+                    .child(format!("· {telemetry_label}")),
+            );
+        }
+
+        let mut compact_btn = div()
+            .id("compact-session-btn")
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.color(ThemeToken::BorderSubtle))
+            .bg(theme.color(ThemeToken::BgElevated))
+            .text_color(theme.color(ThemeToken::FgPrimary))
+            .text_size(px(12.0))
+            .child("Compact");
+        if is_turn_active {
+            compact_btn = compact_btn.opacity(0.45);
+        } else {
+            compact_btn = compact_btn
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme.color(ThemeToken::StatusInfo)))
+                .on_click(self.emit_click(UiActionCommand::CompactSession));
+        }
+
+        let memory_btn = div()
+            .id("toggle-memory-btn")
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.color(if frame.memory.open {
+                ThemeToken::AccentPrimary
+            } else {
+                ThemeToken::BorderSubtle
+            }))
+            .bg(theme.color(if frame.memory.open {
+                ThemeToken::BgCanvas
+            } else {
+                ThemeToken::BgElevated
+            }))
+            .text_color(theme.color(if frame.memory.open {
+                ThemeToken::AccentPrimary
+            } else {
+                ThemeToken::FgPrimary
+            }))
+            .text_size(px(12.0))
+            .cursor_pointer()
+            .hover(|s| s.border_color(theme.color(ThemeToken::AccentPrimary)))
+            .on_click(self.emit_click(UiActionCommand::ToggleMemoryDrawer))
+            .child("Memory");
+
         let right_controls = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2p5()
+            .gap_2()
             .flex_shrink_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.color(ThemeToken::BgCanvas))
-                    .border_1()
-                    .border_color(theme.color(ThemeToken::BorderSubtle))
-                    .child(
-                        div()
-                            .size(px(7.0))
-                            .rounded_full()
-                            .bg(theme.color(conn_token)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.color(ThemeToken::FgSecondary))
-                            .child(format!("{conn_label} · Epoch {}", frame.active_epoch.0)),
-                    ),
-            )
+            .child(status_pill)
+            .child(compact_btn)
             .child(
                 div()
                     .id("place-cutoff-btn")
@@ -299,6 +372,7 @@ impl GpuiRenderer {
                     .on_click(self.emit_click(UiActionCommand::PlaceCutoff))
                     .child("New Cutoff"),
             )
+            .child(memory_btn)
             .child(theme_switcher);
 
         let mut header_col = div()
@@ -471,7 +545,7 @@ impl GpuiRenderer {
             .track_scroll(&self.scroll_handle)
             .child(column);
 
-        if frame.contextual_panels.is_empty() {
+        if frame.contextual_panels.is_empty() && !frame.memory.open {
             return stream_pane.into_any_element();
         }
 
@@ -487,6 +561,10 @@ impl GpuiRenderer {
             .border_l_1()
             .border_color(theme.color(ThemeToken::BorderSubtle))
             .overflow_y_scroll();
+
+        if frame.memory.open {
+            drawer = drawer.child(self.render_memory_inspector(&frame.memory, theme));
+        }
 
         for panel in &frame.contextual_panels {
             drawer = drawer.child(self.render_contextual_panel(panel, frame, theme));
@@ -709,46 +787,111 @@ impl GpuiRenderer {
             }
 
             StreamEntry::EpochDivider {
-                new_epoch, label, ..
+                seq,
+                new_epoch,
+                label,
+                reason,
+                summary,
+                tokens_before,
+                tokens_after,
+                summary_expanded,
+                ..
             } => {
-                let text = match label.as_deref() {
+                let is_compaction = !matches!(reason, CutoffReason::Manual);
+                let accent = if is_compaction {
+                    ThemeToken::StatusInfo
+                } else {
+                    ThemeToken::AccentPrimary
+                };
+                let base_text = match label.as_deref() {
                     Some(l) if !l.trim().is_empty() => {
                         format!("Epoch {} · {}", new_epoch.0, l.trim())
                     }
+                    _ if is_compaction => format!("Epoch {} · Compacted Context", new_epoch.0),
                     _ => format!("Epoch {} · Fresh Context Window", new_epoch.0),
                 };
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .py_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(1.0))
-                            .bg(theme.color(ThemeToken::BorderSubtle)),
-                    )
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(theme.color(ThemeToken::BorderSubtle))
-                            .bg(theme.color(ThemeToken::BgElevated))
-                            .text_color(theme.color(ThemeToken::AccentPrimary))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(text),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(1.0))
-                            .bg(theme.color(ThemeToken::BorderSubtle)),
-                    )
-                    .into_any_element()
+                let reduction = match (tokens_before, tokens_after) {
+                    (Some(b), Some(a)) => format!(
+                        " · {} → {} tok",
+                        format_token_count(*b),
+                        format_token_count(*a)
+                    ),
+                    (Some(b), None) => format!(" · {} tok", format_token_count(*b)),
+                    _ => String::new(),
+                };
+                let toggle_hint = if summary.is_some() {
+                    if *summary_expanded {
+                        " · hide summary ▴"
+                    } else {
+                        " · summary ▾"
+                    }
+                } else {
+                    ""
+                };
+
+                let mut pill = div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "epoch-divider-{}",
+                        seq.0
+                    ))))
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.color(ThemeToken::BorderSubtle))
+                    .bg(theme.color(ThemeToken::BgElevated))
+                    .text_color(theme.color(accent))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{base_text}{reduction}{toggle_hint}"));
+
+                if summary.is_some() {
+                    pill = pill
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(theme.color(accent)))
+                        .on_click(self.emit_click(UiActionCommand::ToggleCutoffSummary(*seq)));
+                }
+
+                let mut container = div().flex().flex_col().gap_2().py_2().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(1.0))
+                                .bg(theme.color(ThemeToken::BorderSubtle)),
+                        )
+                        .child(pill)
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(1.0))
+                                .bg(theme.color(ThemeToken::BorderSubtle)),
+                        ),
+                );
+
+                if *summary_expanded && let Some(text) = summary {
+                    let blocks = parse_markdown(text);
+                    let mut summary_box = div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px_4()
+                        .py_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.color(ThemeToken::BorderSubtle))
+                        .bg(theme.color(ThemeToken::BgSurface));
+                    for block in &blocks {
+                        summary_box = summary_box.child(render_markdown_block(block, theme));
+                    }
+                    container = container.child(summary_box);
+                }
+
+                container.into_any_element()
             }
 
             StreamEntry::InlineCard {
@@ -900,6 +1043,286 @@ impl GpuiRenderer {
         }
 
         wrapper.into_any_element()
+    }
+
+    fn render_memory_inspector(
+        &self,
+        memory: &MemoryInspectorView,
+        theme: &GpuiTheme,
+    ) -> AnyElement {
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.color(ThemeToken::BorderSubtle))
+            .bg(theme.color(ThemeToken::BgCanvas))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.color(ThemeToken::FgPrimary))
+                            .child("Markdown Memory"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("memory-refresh-btn")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.color(ThemeToken::FgSecondary))
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme.color(ThemeToken::FgPrimary)))
+                                    .on_click(self.emit_click(UiActionCommand::RefreshMemory))
+                                    .child("Refresh"),
+                            )
+                            .child(
+                                div()
+                                    .id("memory-close-btn")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.color(ThemeToken::FgMuted))
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme.color(ThemeToken::FgPrimary)))
+                                    .on_click(self.emit_click(UiActionCommand::ToggleMemoryDrawer))
+                                    .child("✕"),
+                            ),
+                    ),
+            );
+
+        if memory.loading {
+            card = card.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.color(ThemeToken::FgMuted))
+                    .child("Loading memory overview…"),
+            );
+            return card.into_any_element();
+        }
+
+        if let Some(err) = &memory.error {
+            card = card.child(
+                div()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.color_with_alpha(ThemeToken::StatusError, 0.12))
+                    .text_size(px(12.0))
+                    .text_color(theme.color(ThemeToken::StatusError))
+                    .child(err.clone()),
+            );
+        }
+
+        if let Some(overview) = &memory.overview {
+            let line_ratio =
+                overview.core_lines.saturating_mul(100) / overview.bounds.max_core_lines.max(1);
+            let byte_ratio =
+                overview.core_bytes.saturating_mul(100) / overview.bounds.max_core_bytes.max(1);
+            let budget_token = if line_ratio >= 80 || byte_ratio >= 80 {
+                ThemeToken::StatusWarn
+            } else {
+                ThemeToken::StatusSuccess
+            };
+
+            let core_body = if overview.core_content.trim().is_empty() {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.color(ThemeToken::FgMuted))
+                    .child("memory/core.md is empty.")
+            } else {
+                div()
+                    .p_2p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.color(ThemeToken::BorderSubtle))
+                    .bg(theme.color(ThemeToken::BgSurface))
+                    .font_family("Menlo")
+                    .text_size(px(11.5))
+                    .line_height(px(17.0))
+                    .text_color(theme.color(ThemeToken::FgSecondary))
+                    .whitespace_normal()
+                    .child(overview.core_content.trim().to_owned())
+            };
+
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.color(ThemeToken::FgSecondary))
+                                    .child("memory/core.md"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.color(budget_token))
+                                    .child(format!(
+                                        "{}/{} lines · {}/{} B",
+                                        overview.core_lines,
+                                        overview.bounds.max_core_lines,
+                                        overview.core_bytes,
+                                        overview.bounds.max_core_bytes,
+                                    )),
+                            ),
+                    )
+                    .child(core_body),
+            );
+
+            let mut topics_section = div().flex().flex_col().gap_1p5().child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.color(ThemeToken::FgSecondary))
+                    .child(format!(
+                        "Topics ({}/{})",
+                        overview.topics.len(),
+                        overview.bounds.max_topics
+                    )),
+            );
+
+            if overview.topics.is_empty() {
+                topics_section = topics_section.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.color(ThemeToken::FgMuted))
+                        .child("No topic files yet."),
+                );
+            } else {
+                for topic in &overview.topics {
+                    let is_selected = memory
+                        .selected_topic
+                        .as_ref()
+                        .is_some_and(|t| t.slug == topic.slug);
+                    let slug = topic.slug.clone();
+                    topics_section = topics_section.child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "memory-topic-{}",
+                                topic.slug
+                            ))))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.color(if is_selected {
+                                ThemeToken::AccentPrimary
+                            } else {
+                                ThemeToken::BorderSubtle
+                            }))
+                            .bg(theme.color(ThemeToken::BgSurface))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(theme.color(ThemeToken::AccentPrimary)))
+                            .on_click(self.emit_click(UiActionCommand::SelectMemoryTopic(slug)))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.color(ThemeToken::FgPrimary))
+                                    .child(topic.slug.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.color(ThemeToken::FgMuted))
+                                    .child(format!("{} lines", topic.lines)),
+                            ),
+                    );
+                }
+            }
+
+            if let Some(loading_slug) = &memory.loading_topic {
+                topics_section = topics_section.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.color(ThemeToken::FgMuted))
+                        .child(format!("Loading {loading_slug}.md…")),
+                );
+            } else if let Some(selected) = &memory.selected_topic {
+                topics_section = topics_section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .mt_1()
+                        .p_2p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.color(ThemeToken::BorderSubtle))
+                        .bg(theme.color(ThemeToken::BgSurface))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.color(ThemeToken::AccentPrimary))
+                                        .child(format!("topics/{}.md", selected.slug)),
+                                )
+                                .child(
+                                    div()
+                                        .id("memory-topic-clear")
+                                        .text_size(px(11.0))
+                                        .text_color(theme.color(ThemeToken::FgMuted))
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(theme.color(ThemeToken::FgPrimary)))
+                                        .on_click(
+                                            self.emit_click(
+                                                UiActionCommand::ClearSelectedMemoryTopic,
+                                            ),
+                                        )
+                                        .child("Hide"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_size(px(11.5))
+                                .line_height(px(17.0))
+                                .text_color(theme.color(ThemeToken::FgSecondary))
+                                .whitespace_normal()
+                                .child(selected.content.trim().to_owned()),
+                        ),
+                );
+            }
+
+            card = card.child(topics_section);
+        }
+
+        card.into_any_element()
     }
 
     fn render_contextual_panel(
@@ -1933,6 +2356,7 @@ pub struct DesktopAppView {
     scheme: Colourscheme,
     disclosure: DisclosureState,
     artifacts: BTreeMap<ArtifactId, ArtifactLoadState>,
+    memory: MemoryInspectorView,
     card_forms: BTreeMap<UiCardId, CardFormState>,
     card_inputs: BTreeMap<String, Entity<TextInput>>,
     composer: Entity<TextInput>,
@@ -1981,6 +2405,7 @@ impl DesktopAppView {
             scheme,
             disclosure: DisclosureState::default(),
             artifacts: BTreeMap::new(),
+            memory: MemoryInspectorView::default(),
             card_forms: BTreeMap::new(),
             card_inputs: BTreeMap::new(),
             composer,
@@ -2291,6 +2716,86 @@ impl DesktopAppView {
                 .detach();
             }
 
+            UiActionCommand::CompactSession => {
+                let Some(session) = self.active_session.clone() else {
+                    return;
+                };
+                self.status_banner = Some("Compacting context…".into());
+                cx.notify();
+                let rt = self.tokio.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = session.compact(None).await.map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            match res {
+                                Ok(()) => this.status_banner = None,
+                                Err(err) => {
+                                    this.status_banner = Some(format!("Compaction error: {err}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+
+            UiActionCommand::ToggleCutoffSummary(seq) => {
+                self.disclosure.toggle_cutoff(seq);
+                cx.notify();
+            }
+
+            UiActionCommand::ToggleMemoryDrawer => {
+                self.memory.open = !self.memory.open;
+                if self.memory.open && self.memory.overview.is_none() {
+                    self.fetch_memory_overview(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+
+            UiActionCommand::RefreshMemory => {
+                self.fetch_memory_overview(cx);
+            }
+
+            UiActionCommand::SelectMemoryTopic(slug) => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                self.memory.loading_topic = Some(slug.clone());
+                self.memory.error = None;
+                cx.notify();
+
+                let rt = self.tokio.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = client.memory_topic(slug).await.map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.memory.loading_topic = None;
+                            match res {
+                                Ok(topic) => this.memory.selected_topic = Some(topic),
+                                Err(err) => this.memory.error = Some(err),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+
+            UiActionCommand::ClearSelectedMemoryTopic => {
+                self.memory.selected_topic = None;
+                cx.notify();
+            }
+
             UiActionCommand::LoadOlderHistory => {
                 if self.loading_history {
                     return;
@@ -2508,6 +3013,35 @@ impl DesktopAppView {
             }
         }
     }
+
+    fn fetch_memory_overview(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.memory.loading = true;
+        self.memory.error = None;
+        cx.notify();
+
+        let rt = self.tokio.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.memory_overview().await.map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.memory.loading = false;
+                    match res {
+                        Ok(overview) => this.memory.overview = Some(overview),
+                        Err(err) => this.memory.error = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 fn placeholder_for_field(spec: &UiCardSpec, field_id: &str) -> Option<String> {
@@ -2550,7 +3084,8 @@ impl Render for DesktopAppView {
             &self.disclosure,
             &self.artifacts,
             &self.card_forms,
-        );
+        )
+        .with_memory(self.memory.clone());
         let theme = GpuiTheme::new(self.scheme.clone());
         let is_turn_active = self.session_view.active_turn.is_some();
 

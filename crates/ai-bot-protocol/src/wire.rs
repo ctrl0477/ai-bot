@@ -155,6 +155,12 @@ pub enum Command {
         session_id: SessionId,
         label: Option<String>,
     },
+    /// Triggers Pi context compaction for the Session, advancing the Epoch on completion.
+    CompactSession {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
     ResolveUiAction {
         session_id: SessionId,
         card_id: UiCardId,
@@ -192,6 +198,7 @@ pub enum CommandEffect {
     TurnStarted { turn_id: TurnId, epoch_id: EpochId },
     TurnAborted,
     CutoffPlaced { epoch_id: EpochId },
+    CompactionTriggered,
     UiActionResolved,
     PanelDismissed,
     SecretConfigured { provider: String },
@@ -215,6 +222,65 @@ pub enum ReadQuery {
     DaemonHealth,
     /// Lists configured provider names & credential kinds (never returns secret material).
     ListSecretProviders,
+    /// Returns bounded `memory/core.md` content, ceiling stats, and topic index.
+    MemoryOverview,
+    /// Lazily reads a single Markdown topic file (`memory/topics/<slug>.md`).
+    MemoryTopic {
+        slug: String,
+    },
+}
+
+/// Hard ceilings enforced on the two-tier Markdown Memory files (ADR-0005).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryBounds {
+    pub max_core_lines: u32,
+    pub max_core_bytes: u64,
+    pub max_topic_bytes: u64,
+    pub max_topics: u32,
+}
+
+impl Default for MemoryBounds {
+    fn default() -> Self {
+        Self {
+            max_core_lines: 120,
+            max_core_bytes: 8_192,
+            max_topic_bytes: 32_768,
+            max_topics: 64,
+        }
+    }
+}
+
+/// Compact metadata for one on-demand topic file (`memory/topics/<slug>.md`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryTopicSummary {
+    pub slug: String,
+    pub title: String,
+    pub lines: u32,
+    pub bytes: u64,
+}
+
+/// Overview of tiered Markdown Memory returned by `ReadQuery::MemoryOverview`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryOverview {
+    pub core_content: String,
+    pub core_lines: u32,
+    pub core_bytes: u64,
+    pub bounds: MemoryBounds,
+    pub topics: Vec<MemoryTopicSummary>,
+}
+
+/// Full content of one topic file returned by `ReadQuery::MemoryTopic`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryTopicContent {
+    pub slug: String,
+    pub title: String,
+    pub content: String,
+    pub lines: u32,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -239,6 +305,12 @@ pub enum ReadResult {
     },
     SecretProviders {
         providers: Vec<SecretProviderSummary>,
+    },
+    MemoryOverview {
+        overview: MemoryOverview,
+    },
+    MemoryTopic {
+        topic: MemoryTopicContent,
     },
 }
 
@@ -283,6 +355,18 @@ pub enum TurnOutcome {
     Failed,
 }
 
+/// Cause of an `EpochCutoff` Milestone (manual blank reset vs Pi context compaction).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CutoffReason {
+    #[default]
+    Manual,
+    CompactionManual,
+    CompactionThreshold,
+    CompactionOverflow,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TokenUsage {
@@ -290,6 +374,27 @@ pub struct TokenUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Total input-side tokens seen by the provider (uncached + cache read + cache write).
+    pub const fn total_input(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    /// Accumulates another `TokenUsage` into `self`.
+    pub fn add_assign(&mut self, other: TokenUsage) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+    }
 }
 
 /// Durable semantic Milestone committed to SQLite WAL before live fan-out.
@@ -337,6 +442,14 @@ pub enum MilestoneKind {
         new_epoch: EpochId,
         previous_epoch: EpochId,
         label: Option<String>,
+        #[serde(default)]
+        reason: CutoffReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<u64>,
     },
     UiCardEmitted {
         turn_id: Option<TurnId>,
@@ -445,6 +558,8 @@ pub enum ProtocolError {
     UiCardAlreadyResolved { card_id: UiCardId },
     #[error("artifact not found: {id:?}")]
     ArtifactNotFound { id: ArtifactId },
+    #[error("memory topic not found: {slug}")]
+    MemoryTopicNotFound { slug: String },
     #[error("invalid command: {reason}")]
     InvalidCommand { reason: String },
     #[error("unauthorized")]

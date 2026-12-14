@@ -7,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ai_bot_protocol::{
     ActiveTurnCatchUp, Actor, ArtifactId, AttachScope, Command, CommandAck, CommandEffect,
-    CommandEnvelope, DeltaEvent, DeltaKind, EpochId, MilestoneKind, MilestoneRecord, ModelConfig,
-    PanelId, ProtocolError, ReadQuery, ReadResult, SecretCredential, Seq, SessionId, SessionMeta,
-    SessionPatch, StreamCursor, StreamFrame, ToolCallId, TurnId, TurnOutcome, UiCardId, UiCardSpec,
-    UiSurface,
+    CommandEnvelope, CutoffReason, DeltaEvent, DeltaKind, EpochId, MemoryBounds, MilestoneKind,
+    MilestoneRecord, ModelConfig, PanelId, ProtocolError, ReadQuery, ReadResult, SecretCredential,
+    Seq, SessionId, SessionMeta, SessionPatch, StackDirection, StreamCursor, StreamFrame, TextRole,
+    ThemeToken, ToolCallId, TurnId, TurnOutcome, UiCardId, UiCardSpec, UiNode, UiSurface,
 };
 use futures_core::Stream;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use tracing::info;
 use uuid::Uuid;
 
+use crate::memory::MemoryStore;
 use crate::runtime::{AgentInput, AgentOutput, AgentRuntime, AgentSpawnSpec, RuntimeError};
 use crate::secrets::{SecretsError, SecretsStore};
 
@@ -39,6 +40,8 @@ pub enum EngineInitError {
 pub struct EngineConfig {
     pub sqlite_path: PathBuf,
     pub secrets_dir: Option<PathBuf>,
+    pub memory_dir: Option<PathBuf>,
+    pub memory_bounds: MemoryBounds,
     pub broadcast_capacity: usize,
     pub idle_hibernation_after: Duration,
 }
@@ -48,6 +51,8 @@ impl EngineConfig {
         Self {
             sqlite_path: sqlite_path.into(),
             secrets_dir: None,
+            memory_dir: None,
+            memory_bounds: MemoryBounds::default(),
             broadcast_capacity: 512,
             idle_hibernation_after: Duration::from_secs(15 * 60),
         }
@@ -55,6 +60,16 @@ impl EngineConfig {
 
     pub fn with_secrets_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.secrets_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_memory_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.memory_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_memory_bounds(mut self, bounds: MemoryBounds) -> Self {
+        self.memory_bounds = bounds;
         self
     }
 
@@ -70,6 +85,16 @@ impl EngineConfig {
         match self.sqlite_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join("pi-agent"),
             _ => PathBuf::from(".ai-bot-agent"),
+        }
+    }
+
+    fn resolved_memory_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.memory_dir {
+            return dir.clone();
+        }
+        match self.sqlite_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("memory"),
+            _ => PathBuf::from(".ai-bot-memory"),
         }
     }
 }
@@ -112,6 +137,7 @@ impl ActiveTurnState {
 struct SessionRuntimeState {
     latest_seq: Seq,
     active_epoch: EpochId,
+    context_gen: u64,
     active_turn: Option<ActiveTurnState>,
     agent_input: Option<mpsc::Sender<AgentInput>>,
     runtime_generation: u64,
@@ -129,6 +155,7 @@ struct EngineInner {
     pool: SqlitePool,
     runtime: Arc<dyn AgentRuntime>,
     secrets: SecretsStore,
+    memory: MemoryStore,
     broadcast_capacity: usize,
     idle_hibernation_after: Duration,
     coordinators: RwLock<HashMap<SessionId, Arc<SessionCoordinator>>>,
@@ -163,6 +190,7 @@ impl SessionEngine {
         sqlx::migrate!("./migrations").run(&pool).await?;
 
         let secrets = SecretsStore::open(config.resolved_secrets_dir())?;
+        let memory = MemoryStore::new(config.resolved_memory_dir(), config.memory_bounds);
         let (workspace_tx, _) = broadcast::channel(128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let engine = Self {
@@ -170,6 +198,7 @@ impl SessionEngine {
                 pool,
                 runtime,
                 secrets,
+                memory,
                 broadcast_capacity: config.broadcast_capacity.max(16),
                 idle_hibernation_after: config.idle_hibernation_after,
                 coordinators: RwLock::new(HashMap::new()),
@@ -186,6 +215,11 @@ impl SessionEngine {
     /// Returns a handle to the daemon's restricted provider secrets store.
     pub fn secrets(&self) -> &SecretsStore {
         &self.inner.secrets
+    }
+
+    /// Returns a handle to the daemon's bounded Markdown Memory store.
+    pub fn memory(&self) -> &MemoryStore {
+        &self.inner.memory
     }
 
     fn spawn_idle_reaper(&self, mut shutdown_rx: watch::Receiver<bool>) {
@@ -273,6 +307,13 @@ impl SessionEngine {
             }
             Command::PlaceCutoff { session_id, label } => {
                 self.handle_place_cutoff(&env.id.0, session_id, label)
+                    .await?
+            }
+            Command::CompactSession {
+                session_id,
+                instructions,
+            } => {
+                self.handle_compact_session(&env.id.0, session_id, instructions)
                     .await?
             }
             Command::ResolveUiAction {
@@ -366,6 +407,14 @@ impl SessionEngine {
                 let providers = self.inner.secrets.list_providers().map_err(internal_err)?;
                 Ok(ReadResult::SecretProviders { providers })
             }
+            ReadQuery::MemoryOverview => {
+                let overview = self.inner.memory.overview()?;
+                Ok(ReadResult::MemoryOverview { overview })
+            }
+            ReadQuery::MemoryTopic { slug } => {
+                let topic = self.inner.memory.read_topic(&slug)?;
+                Ok(ReadResult::MemoryTopic { topic })
+            }
         }
     }
 
@@ -411,6 +460,7 @@ impl SessionEngine {
         }
 
         let meta = self.load_session_meta(session_id).await?;
+        let context_gen = self.load_session_context_gen(session_id).await?;
         let mut guard = self.inner.coordinators.write().await;
         if let Some(coord) = guard.get(session_id) {
             return Ok(coord.clone());
@@ -421,6 +471,7 @@ impl SessionEngine {
             state: Mutex::new(SessionRuntimeState {
                 latest_seq: meta.latest_seq,
                 active_epoch: meta.active_epoch,
+                context_gen,
                 active_turn: None,
                 agent_input: None,
                 runtime_generation: 0,
@@ -714,15 +765,20 @@ impl SessionEngine {
             }
             let previous_epoch = guard.active_epoch;
             let new_epoch = previous_epoch.next();
+            let new_context_gen = guard.context_gen.saturating_add(1);
             guard.active_epoch = new_epoch;
+            guard.context_gen = new_context_gen;
 
-            sqlx::query("UPDATE sessions SET active_epoch = ?1, updated_at_ms = ?2 WHERE id = ?3")
-                .bind(new_epoch.0 as i64)
-                .bind(now_ms())
-                .bind(&session_id.0)
-                .execute(&self.inner.pool)
-                .await
-                .map_err(internal_err)?;
+            sqlx::query(
+                "UPDATE sessions SET active_epoch = ?1, context_gen = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            )
+            .bind(new_epoch.0 as i64)
+            .bind(new_context_gen as i64)
+            .bind(now_ms())
+            .bind(&session_id.0)
+            .execute(&self.inner.pool)
+            .await
+            .map_err(internal_err)?;
 
             let rec = self
                 .commit_milestone_locked(
@@ -732,12 +788,16 @@ impl SessionEngine {
                         new_epoch,
                         previous_epoch,
                         label,
+                        reason: CutoffReason::Manual,
+                        summary: None,
+                        tokens_before: None,
+                        tokens_after: None,
                     },
                 )
                 .await?;
             guard.last_activity = Instant::now();
             // Recycle any awake sidecar so the next Turn spawns deterministically against
-            // `--session-id <session>-e<new_epoch>` with an immutable fresh Epoch prefix.
+            // `--session-id <session>-e<new_context_gen>` with an immutable fresh Epoch prefix.
             let old_agent_tx = guard.agent_input.take();
             (new_epoch, rec.seq, old_agent_tx)
         };
@@ -753,6 +813,43 @@ impl SessionEngine {
             effect: CommandEffect::CutoffPlaced {
                 epoch_id: new_epoch,
             },
+        })
+    }
+
+    async fn handle_compact_session(
+        &self,
+        cmd_id: &str,
+        session_id: SessionId,
+        instructions: Option<String>,
+    ) -> Result<CommandAck, ProtocolError> {
+        let coord = self.coordinator_for(&session_id).await?;
+        let meta = self.load_session_meta(&session_id).await?;
+        let (commit_seq, agent_tx) = {
+            let mut guard = coord.state.lock().await;
+            if let Some(active) = &guard.active_turn {
+                return Err(ProtocolError::TurnInProgress {
+                    turn_id: active.turn_id.clone(),
+                });
+            }
+            let tx = self
+                .ensure_agent_awake_locked(&coord, &mut guard, &meta)
+                .await?;
+            guard.last_activity = Instant::now();
+            (guard.latest_seq, tx)
+        };
+
+        agent_tx
+            .send(AgentInput::Compact { instructions })
+            .await
+            .map_err(|_| ProtocolError::RuntimeUnavailable {
+                reason: "agent runtime closed before accepting compact command".into(),
+            })?;
+
+        Ok(CommandAck {
+            command_id: ai_bot_protocol::CommandId(cmd_id.to_owned()),
+            session_id,
+            commit_seq,
+            effect: CommandEffect::CompactionTriggered,
         })
     }
 
@@ -924,6 +1021,7 @@ impl SessionEngine {
             cwd: meta.cwd.clone(),
             model: meta.model.clone(),
             epoch_id: guard.active_epoch,
+            context_gen: guard.context_gen,
         };
         let channel = self
             .inner
@@ -1143,6 +1241,96 @@ impl SessionEngine {
                                 outcome,
                                 error,
                                 total_usage,
+                            },
+                        )
+                        .await;
+                }
+                AgentOutput::CompactionStarted { .. } => {
+                    let mut guard = coord.state.lock().await;
+                    guard.last_activity = Instant::now();
+                }
+                AgentOutput::CompactionCompleted {
+                    reason,
+                    summary,
+                    tokens_before,
+                    tokens_after,
+                    ..
+                } => {
+                    let mut guard = coord.state.lock().await;
+                    guard.last_activity = Instant::now();
+                    let previous_epoch = guard.active_epoch;
+                    let new_epoch = previous_epoch.next();
+                    guard.active_epoch = new_epoch;
+                    // Note: `context_gen` intentionally stays unchanged so hibernated Sessions
+                    // resume Pi's compacted JSONL file containing the CompactionEntry summary.
+                    let _ = sqlx::query(
+                        "UPDATE sessions SET active_epoch = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    )
+                    .bind(new_epoch.0 as i64)
+                    .bind(now_ms())
+                    .bind(&coord.session_id.0)
+                    .execute(&self.inner.pool)
+                    .await;
+
+                    let label = match reason {
+                        CutoffReason::CompactionThreshold => Some("Auto-compaction".into()),
+                        CutoffReason::CompactionOverflow => Some("Overflow compaction".into()),
+                        CutoffReason::CompactionManual => Some("Compacted".into()),
+                        CutoffReason::Manual => None,
+                    };
+                    let _ = self
+                        .commit_milestone_locked(
+                            &coord,
+                            &mut guard,
+                            MilestoneKind::EpochCutoff {
+                                new_epoch,
+                                previous_epoch,
+                                label,
+                                reason,
+                                summary: Some(summary),
+                                tokens_before,
+                                tokens_after,
+                            },
+                        )
+                        .await;
+                }
+                AgentOutput::CompactionFailed { reason, error } => {
+                    let mut guard = coord.state.lock().await;
+                    guard.last_activity = Instant::now();
+                    let active_turn_id = guard.active_turn.as_ref().map(|t| t.turn_id.clone());
+                    let badge = match reason {
+                        CutoffReason::CompactionThreshold => "Auto-Compaction",
+                        CutoffReason::CompactionOverflow => "Overflow Recovery",
+                        _ => "Compaction",
+                    };
+                    let _ = self
+                        .commit_milestone_locked(
+                            &coord,
+                            &mut guard,
+                            MilestoneKind::UiCardEmitted {
+                                turn_id: active_turn_id,
+                                card_id: UiCardId(format!("compact-err-{}", Uuid::new_v4())),
+                                surface: UiSurface::InlineCard,
+                                spec: UiCardSpec::Declarative {
+                                    schema_version: 1,
+                                    title: None,
+                                    root: UiNode::Stack {
+                                        direction: StackDirection::Row,
+                                        gap: 8,
+                                        children: vec![
+                                            UiNode::Badge {
+                                                label: badge.into(),
+                                                tone: ThemeToken::StatusWarn,
+                                            },
+                                            UiNode::Text {
+                                                content: error,
+                                                role: TextRole::Body,
+                                                color: Some(ThemeToken::FgSecondary),
+                                            },
+                                        ],
+                                    },
+                                },
+                                blocking: false,
                             },
                         )
                         .await;
@@ -1482,6 +1670,21 @@ impl SessionEngine {
                 .map(|t| t.turn_id.clone());
         }
         Ok(meta)
+    }
+
+    async fn load_session_context_gen(&self, session_id: &SessionId) -> Result<u64, ProtocolError> {
+        let row = sqlx::query("SELECT context_gen FROM sessions WHERE id = ?1")
+            .bind(&session_id.0)
+            .fetch_optional(&self.inner.pool)
+            .await
+            .map_err(internal_err)?;
+        let Some(row) = row else {
+            return Err(ProtocolError::SessionNotFound {
+                session_id: session_id.clone(),
+            });
+        };
+        let raw = row.get::<i64, _>("context_gen");
+        Ok(raw.max(1) as u64)
     }
 
     async fn load_all_sessions(&self) -> Result<Vec<SessionMeta>, ProtocolError> {

@@ -11,7 +11,8 @@ pub mod transport;
 
 pub use facade::{ClientError, DaemonClient, LiveSession, UiCardHandle};
 pub use state::{
-    ActiveTurnView, ConnectionState, ContextualPanelView, PendingCardView, SessionView,
+    ActiveTurnView, ConnectionState, ContextualPanelView, PendingCardView, SessionTelemetry,
+    SessionView,
 };
 pub use theme::{Appearance, BuiltinPreset, Colourscheme, Rgba, ThemeError};
 pub use transport::{DaemonTransport, FrameStream, TransportError, WsHttpAdapter};

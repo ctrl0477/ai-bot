@@ -16,6 +16,7 @@ struct DaemonPaths {
     db_path: PathBuf,
     agent_dir: PathBuf,
     sessions_dir: PathBuf,
+    memory_dir: PathBuf,
 }
 
 impl DaemonPaths {
@@ -28,10 +29,14 @@ impl DaemonPaths {
             .unwrap_or_else(|_| data_dir.join("ai-bot.db"));
         let agent_dir = data_dir.join("pi-agent");
         let sessions_dir = data_dir.join("pi-sessions");
+        let memory_dir = std::env::var("AI_BOT_MEMORY_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| data_dir.join("memory"));
         Self {
             db_path,
             agent_dir,
             sessions_dir,
+            memory_dir,
         }
     }
 }
@@ -83,15 +88,20 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(15 * 60);
 
     let secrets = SecretsStore::open(&paths.agent_dir)?;
+    let memory_bounds = ai_bot_daemon::MemoryStore::from_env(&paths.memory_dir).bounds();
     let runtime_mode = std::env::var("AI_BOT_RUNTIME").unwrap_or_else(|_| "pi".into());
     let runtime: Arc<dyn AgentRuntime> = if runtime_mode.eq_ignore_ascii_case("fake") {
         info!("using FakeAgentAdapter (AI_BOT_RUNTIME=fake)");
         Arc::new(FakeAgentAdapter::echo())
     } else {
-        let pi_cfg = PiRpcConfig::new(&paths.sessions_dir, secrets);
+        let pi_cfg = PiRpcConfig::new(&paths.sessions_dir, secrets)
+            .with_memory_dir(&paths.memory_dir)
+            .with_memory_bounds(memory_bounds);
         info!(
             pi_bin = %pi_cfg.program.display(),
             agent_dir = %pi_cfg.secrets.agent_dir().display(),
+            memory_dir = %paths.memory_dir.display(),
+            extensions = pi_cfg.builtin_extensions.len(),
             "using PiRpcAdapter"
         );
         Arc::new(PiRpcAdapter::new(pi_cfg))
@@ -99,6 +109,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     let engine_cfg = EngineConfig::new(&paths.db_path)
         .with_secrets_dir(&paths.agent_dir)
+        .with_memory_dir(&paths.memory_dir)
+        .with_memory_bounds(memory_bounds)
         .with_idle_hibernation(Duration::from_secs(idle_secs));
 
     let engine = SessionEngine::open(engine_cfg, runtime).await?;

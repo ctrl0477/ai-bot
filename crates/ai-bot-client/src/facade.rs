@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use ai_bot_protocol::{
     Actor, ArtifactId, AttachScope, Command, CommandAck, CommandEffect, CommandEnvelope, CommandId,
-    EpochId, ModelConfig, PanelId, ProtocolError, ReadQuery, ReadResult, SecretCredential,
-    SecretProviderSummary, SessionId, SessionMeta, SessionPatch, StreamCursor, TurnId,
-    UiActionPayload, UiCardId, UiCardSpec,
+    EpochId, MemoryOverview, MemoryTopicContent, ModelConfig, PanelId, ProtocolError, ReadQuery,
+    ReadResult, SecretCredential, SecretProviderSummary, SessionId, SessionMeta, SessionPatch,
+    StreamCursor, TurnId, UiActionPayload, UiCardId, UiCardSpec,
 };
 use futures_util::StreamExt;
 use thiserror::Error;
@@ -158,6 +158,29 @@ impl DaemonClient {
         match self.transport.query(ReadQuery::ListSecretProviders).await? {
             ReadResult::SecretProviders { providers } => Ok(providers),
             _ => Err(ClientError::UnexpectedReply("expected SecretProviders")),
+        }
+    }
+
+    /// Reads `memory/core.md`, hard ceiling bounds, and the topic file index.
+    pub async fn memory_overview(&self) -> Result<MemoryOverview, ClientError> {
+        match self.transport.query(ReadQuery::MemoryOverview).await? {
+            ReadResult::MemoryOverview { overview } => Ok(overview),
+            _ => Err(ClientError::UnexpectedReply("expected MemoryOverview")),
+        }
+    }
+
+    /// Lazily reads a single Markdown Memory topic file (`memory/topics/<slug>.md`).
+    pub async fn memory_topic(
+        &self,
+        slug: impl Into<String>,
+    ) -> Result<MemoryTopicContent, ClientError> {
+        match self
+            .transport
+            .query(ReadQuery::MemoryTopic { slug: slug.into() })
+            .await?
+        {
+            ReadResult::MemoryTopic { topic } => Ok(topic),
+            _ => Err(ClientError::UnexpectedReply("expected MemoryTopic")),
         }
     }
 
@@ -371,6 +394,20 @@ impl LiveSession {
         match ack.effect {
             CommandEffect::CutoffPlaced { epoch_id } => Ok(epoch_id),
             _ => Err(ClientError::UnexpectedReply("expected CutoffPlaced")),
+        }
+    }
+
+    /// Triggers Pi context compaction for this Session (advancing the Epoch on completion).
+    pub async fn compact(&self, instructions: Option<String>) -> Result<(), ClientError> {
+        let ack = self
+            .execute(Command::CompactSession {
+                session_id: self.inner.session_id.clone(),
+                instructions,
+            })
+            .await?;
+        match ack.effect {
+            CommandEffect::CompactionTriggered => Ok(()),
+            _ => Err(ClientError::UnexpectedReply("expected CompactionTriggered")),
         }
     }
 

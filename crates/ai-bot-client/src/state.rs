@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use ai_bot_protocol::{
     ActiveTurnCatchUp, DeltaKind, EpochId, MilestoneKind, MilestoneRecord, PanelId, Seq, SessionId,
-    SessionMeta, StreamFrame, ToolCallId, TurnId, UiCardId, UiCardSpec, UiSurface,
+    SessionMeta, StreamFrame, TokenUsage, ToolCallId, TurnId, UiCardId, UiCardSpec, UiSurface,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +61,19 @@ pub struct ContextualPanelView {
     pub updated_seq: Seq,
 }
 
+/// Pure, zero-I/O token and prompt-cache telemetry folded from `SessionView` Milestones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionTelemetry {
+    pub active_epoch: EpochId,
+    pub epoch_turns: u32,
+    pub epoch_usage: TokenUsage,
+    pub session_usage: TokenUsage,
+    /// Latest estimated active-context input token footprint for the current Epoch.
+    pub last_context_tokens: u64,
+    /// Prompt-cache hit rate percentage (`0..=100`) across input tokens in the active Epoch.
+    pub cache_hit_percent: Option<u8>,
+}
+
 /// Pure, render-ready projection of a single Session folded deterministically from `StreamFrame`s.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionView {
@@ -103,6 +116,77 @@ impl SessionView {
     /// Earliest durable Milestone sequence currently loaded (used for `HistoryPage` scroll-back).
     pub fn oldest_loaded_seq(&self) -> Option<Seq> {
         self.milestones.first().map(|m| m.seq)
+    }
+
+    /// Current active `EpochId` for this Session.
+    pub fn active_epoch(&self) -> EpochId {
+        let milestone_max = self
+            .milestones
+            .iter()
+            .map(|m| match &m.kind {
+                MilestoneKind::EpochCutoff { new_epoch, .. } => *new_epoch,
+                _ => m.epoch_id,
+            })
+            .max()
+            .unwrap_or(EpochId::INITIAL);
+        self.meta
+            .as_ref()
+            .map(|m| m.active_epoch.max(milestone_max))
+            .unwrap_or(milestone_max)
+    }
+
+    /// Computes active-Epoch and session-wide token & prompt-cache telemetry directly from Milestones.
+    pub fn telemetry(&self) -> SessionTelemetry {
+        let active_epoch = self.active_epoch();
+        let mut epoch_turns = 0_u32;
+        let mut epoch_usage = TokenUsage::default();
+        let mut session_usage = TokenUsage::default();
+        let mut last_context_tokens = 0_u64;
+
+        for rec in &self.milestones {
+            match &rec.kind {
+                MilestoneKind::EpochCutoff {
+                    new_epoch,
+                    tokens_after: Some(after),
+                    ..
+                } if *new_epoch == active_epoch => {
+                    last_context_tokens = *after;
+                }
+                MilestoneKind::MessageCompleted { usage, .. } if rec.epoch_id == active_epoch => {
+                    let ctx = usage.total_input();
+                    if ctx > 0 {
+                        last_context_tokens = ctx;
+                    }
+                }
+                MilestoneKind::TurnFinished { total_usage, .. } => {
+                    session_usage.add_assign(*total_usage);
+                    if rec.epoch_id == active_epoch {
+                        epoch_turns = epoch_turns.saturating_add(1);
+                        epoch_usage.add_assign(*total_usage);
+                        let ctx = total_usage.total_input();
+                        if ctx > 0 && last_context_tokens == 0 {
+                            last_context_tokens = ctx;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let total_in = epoch_usage.total_input();
+        let cache_hit_percent = (total_in > 0).then(|| {
+            let pct = (epoch_usage.cache_read_tokens.saturating_mul(100)) / total_in;
+            pct.min(100) as u8
+        });
+
+        SessionTelemetry {
+            active_epoch,
+            epoch_turns,
+            epoch_usage,
+            session_usage,
+            last_context_tokens,
+            cache_hit_percent,
+        }
     }
 
     /// Pure deterministic fold of a single `StreamFrame`. Returns `true` if observable state changed.
@@ -498,5 +582,73 @@ mod tests {
             },
         }));
         assert!(!view.contextual_panels.contains_key(&panel_id));
+    }
+
+    #[test]
+    fn telemetry_tracks_active_epoch_and_prompt_cache_hit_rate() {
+        use ai_bot_protocol::{CutoffReason, MessageRole};
+
+        let mut view = SessionView::new(SessionId::home());
+        let usage_e1 = TokenUsage {
+            input_tokens: 2_000,
+            output_tokens: 500,
+            cache_read_tokens: 8_000,
+            cache_write_tokens: 0,
+        };
+        view.apply(&StreamFrame::Milestone(MilestoneRecord {
+            session_id: SessionId::home(),
+            seq: Seq(1),
+            epoch_id: EpochId(1),
+            timestamp_ms: 100,
+            kind: MilestoneKind::MessageCompleted {
+                turn_id: TurnId("t1".into()),
+                role: MessageRole::Assistant,
+                content: "hi".into(),
+                thinking: None,
+                usage: usage_e1,
+            },
+        }));
+        view.apply(&StreamFrame::Milestone(MilestoneRecord {
+            session_id: SessionId::home(),
+            seq: Seq(2),
+            epoch_id: EpochId(1),
+            timestamp_ms: 110,
+            kind: MilestoneKind::TurnFinished {
+                turn_id: TurnId("t1".into()),
+                outcome: TurnOutcome::Completed,
+                error: None,
+                total_usage: usage_e1,
+            },
+        }));
+
+        let t1 = view.telemetry();
+        assert_eq!(t1.active_epoch, EpochId(1));
+        assert_eq!(t1.epoch_turns, 1);
+        assert_eq!(t1.last_context_tokens, 10_000);
+        assert_eq!(t1.cache_hit_percent, Some(80));
+
+        // Compaction advances to Epoch 2 with estimated post-compaction tokens.
+        view.apply(&StreamFrame::Milestone(MilestoneRecord {
+            session_id: SessionId::home(),
+            seq: Seq(3),
+            epoch_id: EpochId(2),
+            timestamp_ms: 200,
+            kind: MilestoneKind::EpochCutoff {
+                new_epoch: EpochId(2),
+                previous_epoch: EpochId(1),
+                label: Some("Auto-compaction".into()),
+                reason: CutoffReason::CompactionThreshold,
+                summary: Some("## Goal\nContinue".into()),
+                tokens_before: Some(120_000),
+                tokens_after: Some(18_000),
+            },
+        }));
+
+        let t2 = view.telemetry();
+        assert_eq!(t2.active_epoch, EpochId(2));
+        assert_eq!(t2.epoch_turns, 0);
+        assert_eq!(t2.last_context_tokens, 18_000);
+        assert_eq!(t2.cache_hit_percent, None);
+        assert_eq!(t2.session_usage.cache_read_tokens, 8_000);
     }
 }

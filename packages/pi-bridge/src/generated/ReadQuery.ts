@@ -6,4 +6,4 @@ import type { SessionId } from "./SessionId";
 /**
  * Read-only queries separated from state-mutating Commands.
  */
-export type ReadQuery = { "query": "list_sessions" } | { "query": "history_page", session_id: SessionId, before_seq: Seq, limit: number, } | { "query": "artifact", id: ArtifactId, } | { "query": "daemon_health" } | { "query": "list_secret_providers" };
+export type ReadQuery = { "query": "list_sessions" } | { "query": "history_page", session_id: SessionId, before_seq: Seq, limit: number, } | { "query": "artifact", id: ArtifactId, } | { "query": "daemon_health" } | { "query": "list_secret_providers" } | { "query": "memory_overview" } | { "query": "memory_topic", slug: string, };

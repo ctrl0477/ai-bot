@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use ai_bot_protocol::{
-    ArtifactId, DeltaKind, EpochId, MessageRole, ModelConfig, SessionId, TokenUsage, ToolCallId,
-    TurnId, TurnOutcome, UiActionPayload, UiCardId, UiCardSpec, UiSurface,
+    ArtifactId, CutoffReason, DeltaKind, EpochId, MessageRole, ModelConfig, SessionId, TokenUsage,
+    ToolCallId, TurnId, TurnOutcome, UiActionPayload, UiCardId, UiCardSpec, UiSurface,
 };
 use async_trait::async_trait;
 use thiserror::Error;
@@ -22,6 +22,9 @@ pub struct AgentSpawnSpec {
     pub cwd: Option<String>,
     pub model: Option<ModelConfig>,
     pub epoch_id: EpochId,
+    /// Monotonic generation incremented only on hard manual Fresh Cutoffs (not Pi compaction)
+    /// so Pi resumes compacted session JSONL files cleanly across idle hibernation.
+    pub context_gen: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +43,9 @@ pub enum AgentInput {
     },
     ResetEpoch {
         new_epoch: EpochId,
+    },
+    Compact {
+        instructions: Option<String>,
     },
     ResolveUiAction {
         card_id: UiCardId,
@@ -87,6 +93,20 @@ pub enum AgentOutput {
         outcome: TurnOutcome,
         error: Option<String>,
         total_usage: TokenUsage,
+    },
+    CompactionStarted {
+        reason: CutoffReason,
+    },
+    CompactionCompleted {
+        reason: CutoffReason,
+        summary: String,
+        tokens_before: Option<u64>,
+        tokens_after: Option<u64>,
+        usage: TokenUsage,
+    },
+    CompactionFailed {
+        reason: CutoffReason,
+        error: String,
     },
 }
 
@@ -190,6 +210,34 @@ impl FakeAgentAdapter {
                                     outcome: TurnOutcome::Aborted,
                                     error: None,
                                     total_usage: TokenUsage::default(),
+                                })
+                                .await;
+                        }
+                        AgentInput::Compact { instructions } => {
+                            let _ = tx
+                                .send(AgentOutput::CompactionStarted {
+                                    reason: CutoffReason::CompactionManual,
+                                })
+                                .await;
+                            let summary = match instructions {
+                                Some(inst) if !inst.trim().is_empty() => {
+                                    format!("## Goal\nCompacted context ({})", inst.trim())
+                                }
+                                _ => "## Goal\nCompacted prior turns into a fresh Epoch summary."
+                                    .into(),
+                            };
+                            let _ = tx
+                                .send(AgentOutput::CompactionCompleted {
+                                    reason: CutoffReason::CompactionManual,
+                                    summary,
+                                    tokens_before: Some(12_000),
+                                    tokens_after: Some(2_400),
+                                    usage: TokenUsage {
+                                        input_tokens: 1_200,
+                                        output_tokens: 240,
+                                        cache_read_tokens: 0,
+                                        cache_write_tokens: 0,
+                                    },
                                 })
                                 .await;
                         }

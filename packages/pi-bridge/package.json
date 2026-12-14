@@ -1,0 +1,25 @@
+{
+  "name": "@ai-bot/pi-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript wire types, Markdown Memory store, and built-in Pi extensions for ai-bot",
+  "exports": {
+    ".": "./src/index.ts",
+    "./memory": "./src/memory/store.ts",
+    "./extensions/context-memory": "./src/extensions/context-memory.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm run test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.4.7",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

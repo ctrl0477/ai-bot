@@ -11,10 +11,10 @@ use ai_bot_daemon::{
     SCRUBBED_SECRET_ENV_VARS, SecretsStore, SessionEngine, router,
 };
 use ai_bot_protocol::{
-    AttachScope, CommandAck, CommandEnvelope, EpochId, MessageRole, MilestoneKind, ModelConfig,
-    NativeDialogSpec, PanelId, ProviderSecretKind, ReadQuery, ReadResult, SecretCredential,
-    SecretProviderSummary, SessionId, SessionPatch, ThinkingLevel, TokenUsage, TurnOutcome,
-    UiCardId, UiCardSpec, UiSurface,
+    AttachScope, CommandAck, CommandEnvelope, CutoffReason, EpochId, MemoryBounds, MessageRole,
+    MilestoneKind, ModelConfig, NativeDialogSpec, PanelId, ProviderSecretKind, ReadQuery,
+    ReadResult, SecretCredential, SecretProviderSummary, SessionId, SessionPatch, ThinkingLevel,
+    TokenUsage, TurnOutcome, UiCardId, UiCardSpec, UiSurface,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -144,6 +144,22 @@ for raw_line in sys.stdin.buffer:
         emit({"type": "agent_settled", "aborted": True})
         continue
 
+    if ctype == "compact":
+        custom = cmd.get("customInstructions") or "default"
+        summary = f"Goal: Compacted ({custom}) on {session_id}"
+        result = {
+            "summary": summary,
+            "firstKeptEntryId": "entry-4",
+            "tokensBefore": 96000,
+            "estimatedTokensAfter": 18000,
+            "usage": {"input": 4000, "output": 800, "cacheRead": 0, "cacheWrite": 0},
+            "details": {},
+        }
+        emit({"type": "compaction_start", "reason": "manual"})
+        emit({"type": "compaction_end", "reason": "manual", "result": result, "aborted": False, "willRetry": False})
+        emit({"id": req_id, "type": "response", "command": "compact", "success": True, "data": result})
+        continue
+
     if ctype == "extension_ui_response":
         if pending_dialog_turn is not None:
             confirmed = cmd.get("confirmed")
@@ -249,6 +265,9 @@ fn mock_pi_adapter(dir: &TempDir, secrets: SecretsStore) -> PiRpcAdapter {
         prefix_args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
         extra_args: Vec::new(),
         sessions_dir: dir.path().join("pi-sessions"),
+        memory_dir: Some(dir.path().join("memory")),
+        memory_bounds: MemoryBounds::default(),
+        builtin_extensions: Vec::new(),
         secrets,
         shutdown_grace: Duration::from_secs(2),
         artifact_threshold_bytes: 512,
@@ -860,4 +879,197 @@ async fn daemon_secrets_cli_set_list_remove_and_import() {
         stdout_after.contains("openai\toauth"),
         "stdout: {stdout_after}"
     );
+}
+
+#[tokio::test]
+async fn compaction_advances_epoch_without_resetting_pi_session_until_manual_cutoff() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("compact.db");
+    let agent_dir = dir.path().join("pi-agent");
+    let memory_dir = dir.path().join("memory");
+    let secrets = SecretsStore::open(&agent_dir).expect("open secrets");
+
+    let adapter = mock_pi_adapter(&dir, secrets);
+    let cfg = EngineConfig::new(&db_path)
+        .with_secrets_dir(&agent_dir)
+        .with_memory_dir(&memory_dir)
+        .with_idle_hibernation(Duration::from_millis(120));
+    let engine = SessionEngine::open(cfg, Arc::new(adapter))
+        .await
+        .expect("open engine");
+    let client = DaemonClient::new(Arc::new(InMemoryAdapter::new(engine.clone())), "test-m4");
+
+    let home = client.open_home().await.expect("open home");
+    let mut rx = home.subscribe_views();
+
+    // Turn 1 runs on context_gen=1 (`home-e1`).
+    home.send_prompt("inspect-env").await.expect("turn 1");
+    let snap1 = wait_for_view(&mut rx, |v| {
+        v.active_turn.is_none()
+            && v.milestones
+                .iter()
+                .any(|m| matches!(m.kind, MilestoneKind::MessageCompleted { .. }))
+    })
+    .await;
+    let msg1: serde_json::Value = serde_json::from_str(
+        snap1
+            .milestones
+            .iter()
+            .find_map(|m| match &m.kind {
+                MilestoneKind::MessageCompleted { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("turn 1 reply"),
+    )
+    .expect("parse inspect-env json");
+    assert_eq!(msg1["session_id"], "home-e1");
+
+    // Manual compaction advances active_epoch 1 -> 2, records summary + token telemetry,
+    // and emits exactly one EpochCutoff (no double emission from compaction_end + response).
+    home.compact(Some("Keep milestone goals".into()))
+        .await
+        .expect("compact session");
+    let snap_compact = wait_for_view(&mut rx, |v| v.active_epoch() == EpochId(2)).await;
+    let cutoffs: Vec<_> = snap_compact
+        .milestones
+        .iter()
+        .filter(|m| matches!(m.kind, MilestoneKind::EpochCutoff { .. }))
+        .collect();
+    assert_eq!(
+        cutoffs.len(),
+        1,
+        "expected exactly 1 compaction EpochCutoff"
+    );
+    match &cutoffs[0].kind {
+        MilestoneKind::EpochCutoff {
+            previous_epoch,
+            new_epoch,
+            reason,
+            summary,
+            tokens_before,
+            tokens_after,
+            ..
+        } => {
+            assert_eq!(*previous_epoch, EpochId(1));
+            assert_eq!(*new_epoch, EpochId(2));
+            assert_eq!(*reason, CutoffReason::CompactionManual);
+            assert!(
+                summary
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Keep milestone goals"))
+            );
+            assert_eq!(*tokens_before, Some(96_000));
+            assert_eq!(*tokens_after, Some(18_000));
+        }
+        _ => unreachable!(),
+    }
+
+    // Let sidecar hibernate, then run Turn 2: MUST resume `home-e1` so compacted Pi session is kept!
+    wait_for_health(&client, 0).await;
+    home.send_prompt("inspect-env").await.expect("turn 2");
+    let snap2 = wait_for_view(&mut rx, |v| {
+        v.active_turn.is_none()
+            && v.milestones
+                .iter()
+                .filter(|m| matches!(m.kind, MilestoneKind::MessageCompleted { .. }))
+                .count()
+                == 2
+    })
+    .await;
+    let msg2: serde_json::Value = serde_json::from_str(
+        snap2
+            .milestones
+            .iter()
+            .rev()
+            .find_map(|m| match &m.kind {
+                MilestoneKind::MessageCompleted { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("turn 2 reply"),
+    )
+    .expect("parse inspect-env json");
+    assert_eq!(
+        msg2["session_id"], "home-e1",
+        "compacted session must stay on home-e1 across hibernation; got {msg2}"
+    );
+
+    // Manual Fresh Cutoff advances BOTH active_epoch (2 -> 3) AND context_gen (1 -> 2),
+    // opening a brand-new blank Pi session (`home-e2`).
+    let new_epoch = home
+        .insert_cutoff(Some("Blank slate".into()))
+        .await
+        .expect("fresh cutoff");
+    assert_eq!(new_epoch, EpochId(3));
+
+    home.send_prompt("inspect-env").await.expect("turn 3");
+    let snap3 = wait_for_view(&mut rx, |v| {
+        v.active_turn.is_none()
+            && v.milestones
+                .iter()
+                .filter(|m| matches!(m.kind, MilestoneKind::MessageCompleted { .. }))
+                .count()
+                == 3
+    })
+    .await;
+    let msg3: serde_json::Value = serde_json::from_str(
+        snap3
+            .milestones
+            .iter()
+            .rev()
+            .find_map(|m| match &m.kind {
+                MilestoneKind::MessageCompleted { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("turn 3 reply"),
+    )
+    .expect("parse inspect-env json");
+    assert_eq!(
+        msg3["session_id"], "home-e2",
+        "manual cutoff must advance Pi session to home-e2; got {msg3}"
+    );
+
+    home.close();
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn memory_overview_and_topic_queries_through_daemon_client() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("memory.db");
+    let memory_dir = dir.path().join("memory");
+    fs::create_dir_all(memory_dir.join("topics")).expect("mkdir topics");
+    fs::write(
+        memory_dir.join("core.md"),
+        "# Core\n- Prefers concise responses\n- Theme: bamboo\n",
+    )
+    .expect("write core");
+    fs::write(
+        memory_dir.join("topics/rust-notes.md"),
+        "# Rust Notes\nUse deep modules and zero hardcoded colors.\n",
+    )
+    .expect("write topic");
+
+    let cfg = EngineConfig::new(&db_path).with_memory_dir(&memory_dir);
+    let engine = SessionEngine::open(cfg, Arc::new(FakeAgentAdapter::echo()))
+        .await
+        .expect("open engine");
+    let client = DaemonClient::new(Arc::new(InMemoryAdapter::new(engine.clone())), "test-mem");
+
+    let overview = client.memory_overview().await.expect("memory overview");
+    assert_eq!(overview.core_lines, 3);
+    assert!(overview.core_content.contains("Theme: bamboo"));
+    assert_eq!(overview.topics.len(), 1);
+    assert_eq!(overview.topics[0].slug, "rust-notes");
+    assert_eq!(overview.topics[0].title, "Rust Notes");
+
+    let topic = client
+        .memory_topic("rust-notes")
+        .await
+        .expect("memory topic");
+    assert!(topic.content.contains("zero hardcoded colors"));
+
+    let missing = client.memory_topic("does-not-exist").await;
+    assert!(missing.is_err());
+
+    engine.shutdown().await;
 }

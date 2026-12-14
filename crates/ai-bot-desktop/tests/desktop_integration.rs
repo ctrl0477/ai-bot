@@ -10,13 +10,13 @@ use ai_bot_client::{
 use ai_bot_daemon::{AgentInput, AgentOutput, EngineConfig, FakeAgentAdapter, SessionEngine};
 use ai_bot_desktop::{
     ArtifactLoadState, CardFormState, DaemonConnection, DisclosureState, HeadlessSnapshotAdapter,
-    LaunchConfig, StreamEntry, UiRenderer, WorkspaceFrame,
+    LaunchConfig, MemoryInspectorView, StreamEntry, UiRenderer, WorkspaceFrame,
 };
 use ai_bot_protocol::{
-    AttachScope, ButtonTone, CommandAck, CommandEnvelope, DeltaKind, EpochId, KeyValueRow,
-    MessageRole, NativeDialogSpec, PanelId, ReadQuery, ReadResult, SelectOption, StackDirection,
-    TextRole, ThemeToken, TokenUsage, ToolCallId, TurnOutcome, UiCardId, UiCardSpec, UiNode,
-    UiSurface,
+    AttachScope, ButtonTone, CommandAck, CommandEnvelope, CutoffReason, DeltaKind, EpochId,
+    KeyValueRow, MemoryBounds, MemoryOverview, MemoryTopicContent, MemoryTopicSummary, MessageRole,
+    NativeDialogSpec, PanelId, ReadQuery, ReadResult, SelectOption, StackDirection, TextRole,
+    ThemeToken, TokenUsage, ToolCallId, TurnOutcome, UiCardId, UiCardSpec, UiNode, UiSurface,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -505,4 +505,170 @@ async fn local_daemon_auto_spawn_roundtrip_over_loopback_ws() {
 
     home.close();
     drop(conn);
+}
+
+#[tokio::test]
+async fn compaction_divider_telemetry_and_memory_inspector_projection() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("desktop-m4.db");
+
+    let adapter = FakeAgentAdapter::with_handler(Arc::new(|_spec, mut rx, tx| {
+        tokio::spawn(async move {
+            while let Some(input) = rx.recv().await {
+                match input {
+                    AgentInput::StartTurn { turn_id, .. } => {
+                        let usage = TokenUsage {
+                            input_tokens: 1_500,
+                            output_tokens: 400,
+                            cache_read_tokens: 8_500,
+                            cache_write_tokens: 0,
+                        };
+                        let _ = tx
+                            .send(AgentOutput::MessageCompleted {
+                                turn_id: turn_id.clone(),
+                                role: MessageRole::Assistant,
+                                content: "Cached response.".into(),
+                                thinking: None,
+                                usage,
+                            })
+                            .await;
+                        let _ = tx
+                            .send(AgentOutput::TurnFinished {
+                                turn_id,
+                                outcome: TurnOutcome::Completed,
+                                error: None,
+                                total_usage: usage,
+                            })
+                            .await;
+                    }
+                    AgentInput::Compact { .. } => {
+                        let _ = tx
+                            .send(AgentOutput::CompactionCompleted {
+                                reason: CutoffReason::CompactionManual,
+                                summary: "## Goal\nShip Milestone 4 cleanly".into(),
+                                tokens_before: Some(120_000),
+                                tokens_after: Some(22_000),
+                                usage: TokenUsage::default(),
+                            })
+                            .await;
+                    }
+                    AgentInput::Shutdown => break,
+                    _ => {}
+                }
+            }
+        })
+    }));
+
+    let engine = SessionEngine::open(EngineConfig::new(&db_path), Arc::new(adapter))
+        .await
+        .expect("open engine");
+    let client = DaemonClient::new(
+        Arc::new(InMemoryAdapter {
+            engine: engine.clone(),
+        }),
+        "desktop-m4",
+    );
+    let home = client.open_home().await.expect("open home");
+    let mut rx = home.subscribe_views();
+
+    home.send_prompt("hello cached").await.expect("send prompt");
+    let view_after_turn = wait_for_view(&mut rx, |v| {
+        v.active_turn.is_none() && v.milestones.len() >= 3
+    })
+    .await;
+
+    let renderer = HeadlessSnapshotAdapter;
+    let scheme = Colourscheme::builtin(BuiltinPreset::Bamboo);
+    let disclosure = DisclosureState::default();
+    let frame1 = WorkspaceFrame::project(
+        client.list_sessions().await.expect("sessions"),
+        &view_after_turn,
+        BuiltinPreset::Bamboo,
+        &disclosure,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    let snap1 = renderer.render_frame(&frame1, &scheme);
+    assert_eq!(
+        snap1.telemetry_summary.as_deref(),
+        Some("10.0k ctx · 85% cached")
+    );
+    assert!(
+        snap1
+            .resolved_tokens_used
+            .contains(&ThemeToken::StatusSuccess)
+    );
+
+    // Trigger compaction and verify collapsed -> expanded summary divider + Memory drawer snapshot.
+    home.compact(None).await.expect("compact");
+    let view_after_compact = wait_for_view(&mut rx, |v| v.active_epoch() == EpochId(2)).await;
+    let cutoff_seq = view_after_compact
+        .milestones
+        .iter()
+        .find(|m| matches!(m.kind, ai_bot_protocol::MilestoneKind::EpochCutoff { .. }))
+        .expect("compaction cutoff")
+        .seq;
+
+    let memory_view = MemoryInspectorView {
+        open: true,
+        loading: false,
+        overview: Some(MemoryOverview {
+            core_content: "# Core\n- Theme: bamboo\n".into(),
+            core_lines: 2,
+            core_bytes: 23,
+            bounds: MemoryBounds::default(),
+            topics: vec![MemoryTopicSummary {
+                slug: "homelab".into(),
+                title: "Homelab".into(),
+                lines: 4,
+                bytes: 80,
+            }],
+        }),
+        selected_topic: Some(MemoryTopicContent {
+            slug: "homelab".into(),
+            title: "Homelab".into(),
+            content: "# Homelab\nTailscale + Podman".into(),
+            lines: 2,
+            bytes: 28,
+        }),
+        loading_topic: None,
+        error: None,
+    };
+
+    let collapsed_frame = WorkspaceFrame::project(
+        client.list_sessions().await.expect("sessions"),
+        &view_after_compact,
+        BuiltinPreset::Bamboo,
+        &disclosure,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .with_memory(memory_view.clone());
+    let collapsed_snap = renderer.render_frame(&collapsed_frame, &scheme);
+    let collapsed_text = collapsed_snap.to_pretty_text();
+    assert!(
+        collapsed_text.contains("[cutoff] Epoch 1 -> Epoch 2 · Compacted (120.0k -> 22.0k tok)")
+    );
+    assert!(collapsed_text.contains("[cutoff-summary:collapsed]"));
+    assert!(collapsed_text.contains("[memory:core] 2/120 lines · 23/8192 bytes"));
+    assert!(collapsed_text.contains("[memory:topic-open:homelab] # Homelab"));
+
+    let mut expanded_disclosure = disclosure.clone();
+    expanded_disclosure.toggle_cutoff(cutoff_seq);
+    let expanded_frame = WorkspaceFrame::project(
+        client.list_sessions().await.expect("sessions"),
+        &view_after_compact,
+        BuiltinPreset::Bamboo,
+        &expanded_disclosure,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .with_memory(memory_view);
+    let expanded_text = renderer
+        .render_frame(&expanded_frame, &scheme)
+        .to_pretty_text();
+    assert!(expanded_text.contains("[cutoff-summary:open] ## Goal\nShip Milestone 4 cleanly"));
+
+    home.close();
+    engine.shutdown().await;
 }

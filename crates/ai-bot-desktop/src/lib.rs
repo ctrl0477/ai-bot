@@ -16,6 +16,6 @@ pub use gpui_view::{DesktopAppView, GpuiRenderer, UiActionCommand};
 pub use markdown::{InlineSpan, MarkdownBlock, parse_markdown};
 pub use renderer::{
     ActiveStreamView, ArtifactLoadState, CardFormState, DisclosureState, GpuiTheme,
-    HeadlessSnapshotAdapter, RenderedSnapshot, StreamEntry, ToolPillStatus, UiRenderer,
-    WorkspaceFrame,
+    HeadlessSnapshotAdapter, MemoryInspectorView, RenderedSnapshot, StreamEntry, ToolPillStatus,
+    UiRenderer, WorkspaceFrame, format_telemetry_summary, format_token_count,
 };

@@ -4,9 +4,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use ai_bot_protocol::{
-    DeltaKind, EpochId, MessageRole, NativeDialogSpec, PanelId, SelectOption, SessionId,
-    StackDirection, TextRole, ThemeToken, TokenUsage, ToolCallId, TurnId, TurnOutcome,
-    UiActionPayload, UiCardId, UiCardSpec, UiNode, UiSurface,
+    CutoffReason, DeltaKind, EpochId, MemoryBounds, MessageRole, NativeDialogSpec, PanelId,
+    SelectOption, SessionId, StackDirection, TextRole, ThemeToken, TokenUsage, ToolCallId, TurnId,
+    TurnOutcome, UiActionPayload, UiCardId, UiCardSpec, UiNode, UiSurface,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -35,6 +35,12 @@ pub struct PiRpcConfig {
     pub extra_args: Vec<String>,
     /// Root directory storing per-Session Pi JSONL session files.
     pub sessions_dir: PathBuf,
+    /// Optional directory for two-tier Markdown Memory (`core.md` + `topics/*.md`).
+    pub memory_dir: Option<PathBuf>,
+    /// Hard ceilings passed to the built-in `ai-bot-context-memory` Pi extension.
+    pub memory_bounds: MemoryBounds,
+    /// Built-in Pi extension paths loaded via `--extension <path>` on spawn.
+    pub builtin_extensions: Vec<PathBuf>,
     /// Restricted secrets store providing `--agent-dir` and subprocess env sanitization.
     pub secrets: SecretsStore,
     /// Maximum time to wait after closing stdin before force-killing a sidecar.
@@ -48,17 +54,78 @@ pub struct PiRpcConfig {
 impl PiRpcConfig {
     /// Creates a production `PiRpcConfig` using auto-discovered `pi` binary and daemon directories.
     pub fn new(sessions_dir: impl Into<PathBuf>, secrets: SecretsStore) -> Self {
+        let sessions_dir = sessions_dir.into();
+        let memory_dir = sessions_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("memory"));
+        let builtin_extensions = discover_context_memory_extension().into_iter().collect();
         Self {
             program: discover_pi_binary(),
             prefix_args: Vec::new(),
             extra_args: vec!["--no-approve".into()],
-            sessions_dir: sessions_dir.into(),
+            sessions_dir,
+            memory_dir,
+            memory_bounds: MemoryBounds::default(),
+            builtin_extensions,
             secrets,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             artifact_threshold_bytes: DEFAULT_ARTIFACT_THRESHOLD_BYTES,
             offline: false,
         }
     }
+
+    pub fn with_memory_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.memory_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_memory_bounds(mut self, bounds: MemoryBounds) -> Self {
+        self.memory_bounds = bounds;
+        self
+    }
+
+    pub fn with_builtin_extensions(mut self, extensions: Vec<PathBuf>) -> Self {
+        self.builtin_extensions = extensions;
+        self
+    }
+}
+
+/// Discovers the built-in `ai-bot-context-memory` Pi extension via `AI_BOT_CONTEXT_EXTENSION`
+/// or standard relative workspace/install locations.
+pub fn discover_context_memory_extension() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("AI_BOT_CONTEXT_EXTENSION") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+
+    let relative = Path::new("packages/pi-bridge/src/extensions/context-memory.ts");
+    if let Ok(cwd) = std::env::current_dir() {
+        let candidate = cwd.join(relative);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            let candidate = ancestor.join(relative);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative);
+    if manifest_candidate.exists() {
+        return Some(manifest_candidate);
+    }
+    None
 }
 
 /// Discovers the `pi` executable via `AI_BOT_PI_BIN`, standard install locations, or `PATH`.
@@ -133,7 +200,8 @@ impl AgentRuntime for PiRpcAdapter {
         std::fs::create_dir_all(&session_dir)
             .map_err(|err| RuntimeError::SpawnFailed(format!("create session dir: {err}")))?;
 
-        let pi_session_id = format_epoch_session_id(&spec.session_id, spec.epoch_id);
+        let pi_session_id =
+            format_epoch_session_id(&spec.session_id, EpochId(spec.context_gen.max(1)));
 
         let mut cmd = Command::new(&self.config.program);
         cmd.args(&self.config.prefix_args);
@@ -148,6 +216,12 @@ impl AgentRuntime for PiRpcAdapter {
             cmd.arg("--thinking").arg(model.thinking.as_pi_str());
         }
 
+        for ext_path in &self.config.builtin_extensions {
+            if ext_path.exists() {
+                cmd.arg("--extension").arg(ext_path);
+            }
+        }
+
         cmd.args(&self.config.extra_args);
 
         if let Some(cwd) = &spec.cwd {
@@ -156,6 +230,26 @@ impl AgentRuntime for PiRpcAdapter {
 
         // Security boundary: strip all provider API keys and daemon tokens from child env.
         self.config.secrets.scrub_command_env(&mut cmd);
+        cmd.env("AI_BOT_SESSION_ID", &spec.session_id.0);
+        if let Some(memory_dir) = &self.config.memory_dir {
+            cmd.env("AI_BOT_MEMORY_DIR", memory_dir);
+        }
+        cmd.env(
+            "AI_BOT_CORE_MEMORY_MAX_LINES",
+            self.config.memory_bounds.max_core_lines.to_string(),
+        );
+        cmd.env(
+            "AI_BOT_CORE_MEMORY_MAX_BYTES",
+            self.config.memory_bounds.max_core_bytes.to_string(),
+        );
+        cmd.env(
+            "AI_BOT_TOPIC_MEMORY_MAX_BYTES",
+            self.config.memory_bounds.max_topic_bytes.to_string(),
+        );
+        cmd.env(
+            "AI_BOT_MAX_MEMORY_TOPICS",
+            self.config.memory_bounds.max_topics.to_string(),
+        );
         if self.config.offline {
             cmd.env("PI_OFFLINE", "1");
         }
@@ -306,6 +400,7 @@ impl PiSupervisor {
     async fn run(mut self) {
         let mut next_req_id: u64 = 0;
         let mut active_turn: Option<ActivePiTurn> = None;
+        let mut pending_compact: Option<PendingCompact> = None;
         let mut pending_dialogs: HashMap<UiCardId, PendingDialogKind> = HashMap::new();
 
         let mut alloc_req_id = || -> String {
@@ -397,6 +492,49 @@ impl PiSupervisor {
                                 warn!(session_id = %self.session_id, "failed writing new_session to pi stdin: {err}");
                             }
                         }
+                        AgentInput::Compact { instructions } => {
+                            let req_id = alloc_req_id();
+                            let payload = match instructions
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(custom) => json!({
+                                    "id": req_id,
+                                    "type": "compact",
+                                    "customInstructions": custom,
+                                }),
+                                None => json!({
+                                    "id": req_id,
+                                    "type": "compact",
+                                }),
+                            };
+                            if let Some(writer) = self.stdin.as_mut() {
+                                if let Err(err) = write_jsonl_line(writer, &payload).await {
+                                    warn!(session_id = %self.session_id, "failed writing compact to pi stdin: {err}");
+                                    let _ = self
+                                        .out_tx
+                                        .send(AgentOutput::CompactionFailed {
+                                            reason: CutoffReason::CompactionManual,
+                                            error: format!("failed writing compact command: {err}"),
+                                        })
+                                        .await;
+                                } else {
+                                    pending_compact = Some(PendingCompact {
+                                        req_id,
+                                        emitted_end: false,
+                                    });
+                                }
+                            } else {
+                                let _ = self
+                                    .out_tx
+                                    .send(AgentOutput::CompactionFailed {
+                                        reason: CutoffReason::CompactionManual,
+                                        error: "pi sidecar stdin closed".into(),
+                                    })
+                                    .await;
+                            }
+                        }
                         AgentInput::ResolveUiAction { card_id, action } => {
                             let dialog_kind = pending_dialogs.remove(&card_id);
                             let payload = encode_extension_ui_response(&card_id, dialog_kind, &action);
@@ -429,6 +567,7 @@ impl PiSupervisor {
                         &self.session_id,
                         &record,
                         &mut active_turn,
+                        &mut pending_compact,
                         &mut pending_dialogs,
                         &self.out_tx,
                         self.artifact_threshold_bytes,
@@ -501,10 +640,24 @@ fn encode_extension_ui_response(
     }
 }
 
+struct PendingCompact {
+    req_id: String,
+    emitted_end: bool,
+}
+
+fn parse_compaction_reason(raw: Option<&str>) -> CutoffReason {
+    match raw {
+        Some("threshold") => CutoffReason::CompactionThreshold,
+        Some("overflow") => CutoffReason::CompactionOverflow,
+        _ => CutoffReason::CompactionManual,
+    }
+}
+
 async fn handle_pi_record(
     session_id: &str,
     record: &Value,
     active_turn: &mut Option<ActivePiTurn>,
+    pending_compact: &mut Option<PendingCompact>,
     pending_dialogs: &mut HashMap<UiCardId, PendingDialogKind>,
     out_tx: &mpsc::Sender<AgentOutput>,
     artifact_threshold_bytes: usize,
@@ -557,6 +710,50 @@ async fn handle_pi_record(
                             total_usage: finished.total_usage,
                         })
                         .await;
+                }
+            } else if command == "compact"
+                && pending_compact
+                    .as_ref()
+                    .is_some_and(|p| req_id.is_none() || req_id == Some(p.req_id.as_str()))
+            {
+                let pending = pending_compact.take().expect("checked above");
+                if !pending.emitted_end {
+                    if success {
+                        let data = record.get("data");
+                        let summary = data
+                            .and_then(|d| d.get("summary"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Context compacted.")
+                            .to_owned();
+                        let tokens_before = data
+                            .and_then(|d| d.get("tokensBefore"))
+                            .and_then(Value::as_u64);
+                        let tokens_after = data
+                            .and_then(|d| d.get("estimatedTokensAfter"))
+                            .and_then(Value::as_u64);
+                        let usage = parse_usage(data.and_then(|d| d.get("usage")));
+                        let _ = out_tx
+                            .send(AgentOutput::CompactionCompleted {
+                                reason: CutoffReason::CompactionManual,
+                                summary,
+                                tokens_before,
+                                tokens_after,
+                                usage,
+                            })
+                            .await;
+                    } else {
+                        let error = record
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("compaction failed")
+                            .to_owned();
+                        let _ = out_tx
+                            .send(AgentOutput::CompactionFailed {
+                                reason: CutoffReason::CompactionManual,
+                                error,
+                            })
+                            .await;
+                    }
                 }
             } else if !success {
                 let error = record
@@ -756,6 +953,55 @@ async fn handle_pi_record(
                     total_usage: turn.total_usage,
                 })
                 .await;
+        }
+        "compaction_start" => {
+            let reason = parse_compaction_reason(record.get("reason").and_then(Value::as_str));
+            let _ = out_tx.send(AgentOutput::CompactionStarted { reason }).await;
+        }
+        "compaction_end" => {
+            let reason = parse_compaction_reason(record.get("reason").and_then(Value::as_str));
+            let aborted = record
+                .get("aborted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(pending) = pending_compact.as_mut() {
+                pending.emitted_end = true;
+            }
+            if aborted {
+                let _ = out_tx
+                    .send(AgentOutput::CompactionFailed {
+                        reason,
+                        error: "Compaction was cancelled".into(),
+                    })
+                    .await;
+            } else if let Some(res) = record.get("result").filter(|v| v.is_object()) {
+                let summary = res
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Context compacted.")
+                    .to_owned();
+                let tokens_before = res.get("tokensBefore").and_then(Value::as_u64);
+                let tokens_after = res.get("estimatedTokensAfter").and_then(Value::as_u64);
+                let usage = parse_usage(res.get("usage"));
+                let _ = out_tx
+                    .send(AgentOutput::CompactionCompleted {
+                        reason,
+                        summary,
+                        tokens_before,
+                        tokens_after,
+                        usage,
+                    })
+                    .await;
+            } else {
+                let error = record
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("compaction failed")
+                    .to_owned();
+                let _ = out_tx
+                    .send(AgentOutput::CompactionFailed { reason, error })
+                    .await;
+            }
         }
         "extension_ui_request" => {
             let turn_id = active_turn.as_ref().map(|t| t.turn_id.clone());
