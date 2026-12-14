@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
@@ -27,10 +29,64 @@ pub enum Actor {
 #[ts(export)]
 pub enum ThinkingLevel {
     Off,
+    Minimal,
     Low,
     #[default]
     Medium,
     High,
+    Xhigh,
+    Max,
+}
+
+impl ThinkingLevel {
+    /// Returns the exact lowercase token expected by Pi RPC `set_thinking_level` / `--thinking`.
+    pub const fn as_pi_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// Kind of provider credential stored in the daemon's restricted secrets store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderSecretKind {
+    ApiKey,
+    OAuth,
+}
+
+/// Non-secret summary returned by `ReadQuery::ListSecretProviders` (raw keys never leave the daemon).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SecretProviderSummary {
+    pub provider: String,
+    pub kind: ProviderSecretKind,
+}
+
+/// Write-only credential payload accepted by `Command::ConfigureSecret`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "credential", rename_all = "snake_case")]
+#[ts(export)]
+pub enum SecretCredential {
+    ApiKey {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<BTreeMap<String, String>>,
+    },
+    OAuth {
+        access: String,
+        refresh: String,
+        expires: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra: Option<serde_json::Value>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -108,6 +164,14 @@ pub enum Command {
         session_id: SessionId,
         panel_id: PanelId,
     },
+    /// Write-only command to persist a provider API key or OAuth credential in the daemon's
+    /// restricted secrets store. Never echoed in Milestones or query results.
+    ConfigureSecret {
+        provider: String,
+        credential: SecretCredential,
+    },
+    /// Removes a provider credential from the daemon's restricted secrets store.
+    RemoveSecret { provider: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -130,6 +194,8 @@ pub enum CommandEffect {
     CutoffPlaced { epoch_id: EpochId },
     UiActionResolved,
     PanelDismissed,
+    SecretConfigured { provider: String },
+    SecretRemoved { provider: String },
 }
 
 /// Read-only queries separated from state-mutating Commands.
@@ -147,6 +213,8 @@ pub enum ReadQuery {
         id: ArtifactId,
     },
     DaemonHealth,
+    /// Lists configured provider names & credential kinds (never returns secret material).
+    ListSecretProviders,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -168,6 +236,9 @@ pub enum ReadResult {
     DaemonHealth {
         awake_runtimes: u32,
         session_count: u32,
+    },
+    SecretProviders {
+        providers: Vec<SecretProviderSummary>,
     },
 }
 

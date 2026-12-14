@@ -35,6 +35,9 @@ pub enum AgentInput {
     AbortTurn {
         turn_id: TurnId,
     },
+    SetModel {
+        model: ModelConfig,
+    },
     ResetEpoch {
         new_epoch: EpochId,
     },
@@ -190,7 +193,9 @@ impl FakeAgentAdapter {
                                 })
                                 .await;
                         }
-                        AgentInput::ResetEpoch { .. } | AgentInput::ResolveUiAction { .. } => {}
+                        AgentInput::SetModel { .. }
+                        | AgentInput::ResetEpoch { .. }
+                        | AgentInput::ResolveUiAction { .. } => {}
                         AgentInput::Shutdown => break,
                     }
                 }

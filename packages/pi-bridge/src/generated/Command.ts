@@ -2,10 +2,11 @@
 import type { ArtifactId } from "./ArtifactId";
 import type { ModelConfig } from "./ModelConfig";
 import type { PanelId } from "./PanelId";
+import type { SecretCredential } from "./SecretCredential";
 import type { SessionId } from "./SessionId";
 import type { SessionPatch } from "./SessionPatch";
 import type { TurnId } from "./TurnId";
 import type { UiActionPayload } from "./UiActionPayload";
 import type { UiCardId } from "./UiCardId";
 
-export type Command = { "type": "create_session", name: string, cwd: string | null, model: ModelConfig | null, } | { "type": "update_session", session_id: SessionId, patch: SessionPatch, } | { "type": "submit_turn", session_id: SessionId, text: string, attachments: Array<ArtifactId>, } | { "type": "abort_turn", session_id: SessionId, turn_id: TurnId, } | { "type": "place_cutoff", session_id: SessionId, label: string | null, } | { "type": "resolve_ui_action", session_id: SessionId, card_id: UiCardId, action: UiActionPayload, } | { "type": "dismiss_panel", session_id: SessionId, panel_id: PanelId, };
+export type Command = { "type": "create_session", name: string, cwd: string | null, model: ModelConfig | null, } | { "type": "update_session", session_id: SessionId, patch: SessionPatch, } | { "type": "submit_turn", session_id: SessionId, text: string, attachments: Array<ArtifactId>, } | { "type": "abort_turn", session_id: SessionId, turn_id: TurnId, } | { "type": "place_cutoff", session_id: SessionId, label: string | null, } | { "type": "resolve_ui_action", session_id: SessionId, card_id: UiCardId, action: UiActionPayload, } | { "type": "dismiss_panel", session_id: SessionId, panel_id: PanelId, } | { "type": "configure_secret", provider: string, credential: SecretCredential, } | { "type": "remove_secret", provider: string, };

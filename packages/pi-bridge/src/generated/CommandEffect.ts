@@ -2,4 +2,4 @@
 import type { EpochId } from "./EpochId";
 import type { TurnId } from "./TurnId";
 
-export type CommandEffect = { "effect": "session_created" } | { "effect": "session_updated" } | { "effect": "turn_started", turn_id: TurnId, epoch_id: EpochId, } | { "effect": "turn_aborted" } | { "effect": "cutoff_placed", epoch_id: EpochId, } | { "effect": "ui_action_resolved" } | { "effect": "panel_dismissed" };
+export type CommandEffect = { "effect": "session_created" } | { "effect": "session_updated" } | { "effect": "turn_started", turn_id: TurnId, epoch_id: EpochId, } | { "effect": "turn_aborted" } | { "effect": "cutoff_placed", epoch_id: EpochId, } | { "effect": "ui_action_resolved" } | { "effect": "panel_dismissed" } | { "effect": "secret_configured", provider: string, } | { "effect": "secret_removed", provider: string, };

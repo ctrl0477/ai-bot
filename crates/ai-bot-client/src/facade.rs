@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use ai_bot_protocol::{
     Actor, ArtifactId, AttachScope, Command, CommandAck, CommandEffect, CommandEnvelope, CommandId,
-    EpochId, ModelConfig, PanelId, ProtocolError, ReadQuery, ReadResult, SessionId, SessionMeta,
-    SessionPatch, StreamCursor, TurnId, UiActionPayload, UiCardId, UiCardSpec,
+    EpochId, ModelConfig, PanelId, ProtocolError, ReadQuery, ReadResult, SecretCredential,
+    SecretProviderSummary, SessionId, SessionMeta, SessionPatch, StreamCursor, TurnId,
+    UiActionPayload, UiCardId, UiCardSpec,
 };
 use futures_util::StreamExt;
 use thiserror::Error;
@@ -110,6 +111,53 @@ impl DaemonClient {
                 session_count,
             } => Ok((awake_runtimes, session_count)),
             _ => Err(ClientError::UnexpectedReply("expected DaemonHealth")),
+        }
+    }
+
+    /// Configures a provider API key in the daemon's restricted secrets store (write-only).
+    pub async fn configure_api_key(
+        &self,
+        provider: impl Into<String>,
+        key: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        self.configure_secret(
+            provider,
+            SecretCredential::ApiKey {
+                key: key.into(),
+                env: None,
+            },
+        )
+        .await
+    }
+
+    /// Configures a provider API key or OAuth credential in the daemon's restricted secrets store.
+    pub async fn configure_secret(
+        &self,
+        provider: impl Into<String>,
+        credential: SecretCredential,
+    ) -> Result<(), ClientError> {
+        self.execute(Command::ConfigureSecret {
+            provider: provider.into(),
+            credential,
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a provider credential from the daemon's restricted secrets store.
+    pub async fn remove_secret(&self, provider: impl Into<String>) -> Result<(), ClientError> {
+        self.execute(Command::RemoveSecret {
+            provider: provider.into(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Lists configured provider names and credential kinds (never returns raw secrets).
+    pub async fn list_secret_providers(&self) -> Result<Vec<SecretProviderSummary>, ClientError> {
+        match self.transport.query(ReadQuery::ListSecretProviders).await? {
+            ReadResult::SecretProviders { providers } => Ok(providers),
+            _ => Err(ClientError::UnexpectedReply("expected SecretProviders")),
         }
     }
 
